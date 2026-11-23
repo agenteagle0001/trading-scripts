@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Unified trader. Single main loop, shared risk layer, multiple strategies."""
+import importlib
+import inspect
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from core.broker import Broker
+from core.journal import Journal
+from core.options_filter import LiquidityCheck, OptionLiquidityConfig, check_option_liquidity
+from core.positions import PositionRegistry
+from core.risk import RiskConfig, RiskLayer
+from core.universe import filter_by_strategy, load_universe, sector_for
+from strategies.base import Strategy
+
+
+def _looks_like_option(symbol: str) -> bool:
+    """Heuristic: OCC option symbols contain 6 expiry digits + 'C'/'P' + 8 strike digits."""
+    import re
+    return bool(re.match(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$", symbol))
+
+
+def _check_option_liquidity(broker, symbol: str, cfg: OptionLiquidityConfig) -> LiquidityCheck:
+    """Fetch option snapshot and validate liquidity. Fail-open if data unavailable."""
+    try:
+        snap = broker.get_option_snapshot(symbol)
+        return check_option_liquidity(snap, cfg)
+    except Exception as e:
+        # If we can't verify, fail-closed — don't enter unknown-liquidity positions
+        return LiquidityCheck.fail(f"Could not fetch snapshot: {e}")
+
+
+def load_strategies(config: dict, universe: dict) -> list:
+    """Discover enabled strategies from config. Each strategies/<name>.py exposes a Strategy subclass."""
+    strategies = []
+    for name, cfg in config["strategies"].items():
+        if not cfg.get("enabled", False):
+            continue
+        try:
+            module = importlib.import_module(f"strategies.{name}")
+        except ImportError as e:
+            print(f"[trader] Could not import strategies.{name}: {e}")
+            continue
+        for _, cls in inspect.getmembers(module, inspect.isclass):
+            if issubclass(cls, Strategy) and cls is not Strategy and cls.name == name:
+                syms = filter_by_strategy(universe, name)
+                params = {**cfg.get("params", {}), "universe": syms}
+                try:
+                    strategies.append(cls(**params))
+                except TypeError:
+                    strategies.append(cls())
+                break
+        else:
+            print(f"[trader] No Strategy subclass with name={name!r} found in strategies/{name}.py")
+    return strategies
+
+
+def main():
+    config_path = Path(__file__).parent / "config.yaml"
+    config = yaml.safe_load(config_path.read_text())
+
+    broker = Broker(paper=config["broker"]["paper"])
+    registry = PositionRegistry()
+    registry.sync_from_broker(broker)
+
+    account = broker.get_account()
+    buying_power = float(account.get("buying_power", 0) or 0)
+
+    risk = RiskLayer(RiskConfig(**config["risk"]), buying_power)
+    journal = Journal(config["journal"]["path"])
+
+    # Restore strategy tags for positions carried over from previous runs.
+    # The trader runs as a fresh process every 30 min via cron, so without this
+    # the registry rebuilds from Alpaca with strategy=None — which makes every
+    # strategy's manage() bail out early (position.strategy != self.name).
+    # Result: exits never fire and by_strategy() always returns [].
+    restored = 0
+    for t in journal.data.get("trades", []):
+        if t.get("status") == "open" and t.get("symbol") and t.get("strategy"):
+            if t["symbol"] in registry.positions:
+                registry.tag(t["symbol"], t["strategy"], t.get("tags") or {})
+                restored += 1
+                # Restore the peak price so trailing stops measure from the real
+                # high-water mark, not from entry.
+                peak = t.get("peak_price")
+                if peak:
+                    registry.positions[t["symbol"]].peak_price = float(peak)
+    if restored:
+        print(f"[trader] restored strategy tags for {restored} open position(s) from journal")
+
+    universe = load_universe(config)
+    print(f"[trader] universe: {len(universe['all'])} symbols "
+          f"(core={len(universe['core'])}, defensive={sum(len(v) for v in universe['defensive'].values())}, "
+          f"etfs={len(universe['etfs'])})")
+    opt_liq = OptionLiquidityConfig(**config.get("option_liquidity", {}))
+    print(f"[trader] option liquidity filter: OI>={opt_liq.min_open_interest}, "
+          f"spread<={opt_liq.max_bid_ask_pct:.0%}, vol>={opt_liq.min_volume}")
+    strategies = load_strategies(config, universe)
+
+    print(f"[trader] {datetime.now().isoformat()} tick start")
+    print(f"[trader] account buying_power=${buying_power:,.0f}")
+    print(f"[trader] {len(registry.positions)} positions open, ${registry.total_exposure():,.0f} exposure")
+    print(f"[trader] {len(strategies)} strategies loaded: {[s.name for s in strategies]}")
+
+    # 1. Manage existing positions first (exits have priority)
+    for pos in list(registry.positions.values()):
+        # Update peak price (used by trailing-stop strategies)
+        if pos.qty != 0:
+            current_price = pos.market_value / abs(pos.qty)
+            registry.update_peak(pos.symbol, current_price)
+            # Persist peak across process restarts (trader runs fresh every 30 min).
+            journal.update_peak(pos.symbol, registry.positions[pos.symbol].peak_price)
+        for strat in strategies:
+            action = strat.manage(pos, registry)
+            if action is None:
+                continue
+            result = broker.submit_order(action.to_order())
+            ok = "id" in result and not result.get("error")
+            print(f"[trader] {'OK' if ok else 'DENY'} exit {pos.symbol} via {strat.name}: {result}")
+            if ok:
+                registry.tag(pos.symbol, strat.name, action.tags)
+                # Journal the close. Without this, exits never update the
+                # journal — stats stay at zero and stale "open" entries linger
+                # (they'd get re-tagged on later ticks).
+                exit_price = pos.market_value / abs(pos.qty) if pos.qty else 0.0
+                pnl = (exit_price - pos.avg_entry_price) * abs(pos.qty)
+                journal.record_close(pos.symbol, exit_price, pnl, reason="EXIT")
+            break
+
+    # 2. Re-sync after exits
+    registry.sync_from_broker(broker)
+
+    # 3. Evaluate strategies for new entries
+    for strat in strategies:
+        proposals = strat.evaluate(registry)
+        for prop in proposals:
+            # Option-liquidity check for option symbols (heuristic: contains expiry digits)
+            if _looks_like_option(prop.symbol):
+                liq = _check_option_liquidity(broker, prop.symbol, opt_liq)
+                if not liq.liquid:
+                    print(f"[trader] DENY entry {prop.symbol} ({strat.name}): illiquid ({liq.reason})")
+                    continue
+            registry.tag(prop.symbol, strat.name, prop.tags)
+            strat_exposure = sum(p.exposure() for p in registry.by_strategy(strat.name))
+            sector = prop.tags.get("sector", "") or sector_for(universe, prop.symbol)
+            sector_exposure = sum(p.exposure() for p in registry.positions.values() if p.tags.get("sector") == sector)
+
+            check = risk.check_trade(
+                current_exposure=registry.total_exposure(),
+                current_position_count=registry.count(),
+                strategy=strat.name,
+                proposed_exposure=prop.qty * 100,
+                strategy_exposure=strat_exposure,
+                sector=sector,
+                sector_exposure=sector_exposure,
+            )
+            if not check.allowed:
+                print(f"[trader] DENY entry {prop.symbol} ({strat.name}): {check.reason}")
+                continue
+            result = broker.submit_order(prop.to_order())
+            ok = "id" in result and not result.get("error")
+            print(f"[trader] {'OK' if ok else 'FAIL'} entry {prop.symbol} ({strat.name}): {result}")
+            if ok:
+                journal.record_open({**prop.__dict__, "order_id": result.get("id")})
+
+    print(f"[trader] tick complete\n")
+
+
+if __name__ == "__main__":
+    main()

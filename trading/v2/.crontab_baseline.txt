@@ -1,0 +1,40 @@
+# =============================================================================
+# System Crontab - Updated 2026-10-07 (intraday runner added)
+# Owner: Colton Cummings
+#
+# CHANGES THIS UPDATE:
+# - ADDED */5 SPY intraday mean-reversion runner (separate fast-tick script)
+# - rsi_stock + vix_spread_matrix remain on 30-min cron
+# - Dashboard, watchdog, integrity check unchanged
+# - Old traders still disabled
+# =============================================================================
+
+0 7 * * * /home/colton/.openclaw/workspace/instagram/run_instagram.sh
+0 0,12 * * * cd /home/colton/.openclaw/workspace && /usr/bin/python3 /home/colton/.openclaw/workspace/dashboard/scripts/fetch_data.py >> /home/colton/.openclaw/workspace/dashboard/log.txt 2>&1
+
+# --- Kalshi BTC trader (untouched, working well) ---
+*/5 * * * * cd /home/colton/.openclaw/workspace/kalshi && /usr/bin/python3 live_trader.py --once >> /home/colton/.openclaw/workspace/kalshi/trades.log 2>&1
+0 0 * * 1 cd /home/colton/.openclaw/workspace/kalshi && /usr/bin/python3 retrain_from_log.py >> /home/colton/.openclaw/workspace/kalshi/retrain.log 2>&1
+
+# --- Unified v2 trader (rsi_stock + vix_spread_matrix, 30-min ticks) ---
+*/30 8-14 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 trader.py >> /tmp/v2_trader.log 2>&1
+
+# --- SPY intraday mean-reversion (5-min ticks, separate runner) ---
+*/5 8-15 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 spy_intraday_runner.py >> /tmp/spy_intraday.log 2>&1
+
+# --- V2 trader watchdog (every 15m during market hours) ---
+*/15 8-14 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 scripts/watchdog.py >> /tmp/v2_watchdog.log 2>&1
+
+# --- Crontab integrity check (nightly 11:30 PM) ---
+30 23 * * * /usr/bin/python3 /home/colton/.openclaw/workspace/trading/v2/scripts/crontab_integrity_check.py >> /tmp/v2_crontab_check.log 2>&1
+
+# --- DISABLED: Old traders superseded by v2 ---
+# */30 8-14 * * 1-5 cd /home/colton/.openclaw/workspace && /usr/bin/python3 /home/colton/.openclaw/workspace/trading/alpaca_paper_trader.py >> /tmp/alpaca.log 2>&1
+# 0 8-14 * * 1-5 cd /home/colton/.openclaw/workspace/agents/stock-scanner && /usr/bin/python3 bullish_scan.py >> /tmp/bullish_scan.log 2>&1
+# */30 8-14 * * 1-5 /home/colton/.openclaw/workspace/trading/run_spy_trader.sh /home/colton/.openclaw/workspace/trading/spy_options_trader.py >> /tmp/spy_trader.log 2>&1
+
+# --- Weekly SPY ML retrain — PAUSED ---
+# 0 0 * * 1 /home/colton/.openclaw/workspace/trading/run_spy_trader.sh /home/colton/.openclaw/workspace/trading/spy_retrain.py >> /tmp/spy_retrain.log 2>&1
+
+# --- Dashboard auto-start on reboot ---
+@reboot cd /home/colton/.openclaw/workspace/dashboard && /usr/bin/python3 -u server.py >> /home/colton/.openclaw/workspace/dashboard/server.log 2>&1 &

@@ -5,3 +5,9 @@ __pycache__/
 secrets/
 gh_2.87.3_linux_amd64/
 gh.tar.gz
+
+# Real credentials — never commit
+trading/secret_config.py
+trading/secret_data/
+trading/venv/
+trading/v2/.venv/

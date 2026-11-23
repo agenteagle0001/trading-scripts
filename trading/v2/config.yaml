@@ -1,0 +1,125 @@
+# Unified trader v2 configuration
+broker:
+  paper: true
+
+# === Universe (single source of truth, replaces all hardcoded ticker lists) ===
+universe:
+  core:                           # large-cap core (current scanner universe)
+    - AAPL
+    - MSFT
+    - GOOGL
+    - AMZN
+    - NVDA
+    - META
+    - TSLA
+    - AMD
+    - NFLX
+    - AVGO
+    - COST
+    - ORCL
+    - CRM
+    - ADBE
+    - PYPL
+    - INTC
+    - QCOM
+    - TXN
+    - AMAT
+    - MU
+    - IBM
+    - GS
+    - JPM
+    - BAC
+    - WFC
+    - V
+    - MA
+    - DIS
+    - KO
+    - PEP
+  defensive:                      # sector diversification
+    healthcare:
+      - UNH
+      - LLY
+      - JNJ
+      - PFE
+      - ABBV
+    staples:
+      - PG
+      - WMT
+    energy:
+      - XOM
+      - CVX
+      - COP
+    utilities:
+      - NEE
+      - DUK
+  etfs:                           # sector ETFs as candidates
+    - SPY
+    - QQQ
+    - XLV
+    - XLP
+    - XLE
+    - XLU
+
+risk:
+  max_total_exposure_pct: 0.60
+  max_open_positions: 8
+  per_strategy_budget_pct: 0.25
+  per_sector_cap_pct: 0.30
+  drawdown_pause_pct: 0.10
+  rolling_window: 20
+  drawdown_min_trades: 10
+
+# Option liquidity filter (skip illiquid contracts)
+option_liquidity:
+  min_open_interest: 100
+  max_bid_ask_pct: 0.05           # 5% of mid price
+  min_volume: 10
+
+strategies:
+  rsi_stock:
+    enabled: true
+    budget_pct: 25
+    params:
+      rsi_period: 14
+      # Step 3: relaxed thresholds for more signals
+      oversold: 35                # was 30 — slightly more permissive
+      overbought: 65              # was 70 — slightly more permissive
+      stop_loss: 0.04             # fallback fixed SL (rarely hit now)
+      take_profit: 0.08
+      trail_pct: 0.04             # exit if price drops 4% from peak since entry (best risk-adjusted in sweep)
+      max_positions: 5
+      position_size_dollars: 5000
+  vix_spread_matrix:
+    enabled: true                # paper-trading via Alpaca
+    budget_pct: 25
+    params:
+      vix_high: 20.0              # VIX above → high-vol regime → sell premium
+      vix_low: 15.0               # VIX below → low-vol regime → buy cheap options
+      ma_period: 20               # SPY above/below MA determines direction
+      target_dte: 14              # days to expiry for new spreads
+      contracts: 1                # contracts per trade
+      max_concurrent: 3           # max simultaneous spread positions
+  spy_intraday_meanrev:
+    enabled: true                # paper-trading via Alpaca (5-min cron, separate runner)
+    budget_pct: 5
+    params:
+      rsi_period: 14
+      oversold: 25                # 5-min RSI < 25 → enter long
+      overbought: 75              # 5-min RSI > 75 → enter short
+      target_pct: 0.003           # +0.3% profit target
+      stop_pct: 0.005             # -0.5% stop loss
+      position_pct: 0.05          # 5% of equity per trade
+      max_daily_loss_pct: 0.01    # 1% of equity daily cap
+      eod_exit_hour: 15
+      eod_exit_minute: 55
+      no_entry_first_min: 15      # skip first 15 min after open
+  spy_bear_call:
+    enabled: false
+  bull_put_spread:
+    enabled: false
+
+schedule:
+  market_hours_only: true
+
+journal:
+  path: /home/colton/.openclaw/workspace/trading/v2/journal.json
