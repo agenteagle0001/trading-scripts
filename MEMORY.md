@@ -39,11 +39,139 @@
 - **SEO:** sitemap.xml, robots.txt, JSON-LD schema, OG tags — all done
 - **Monetization:** Not yet — affiliate links, AdSense, or sponsored calculators possible
 
+## Kalshi BTC Trading
+
+- **Repo:** ~/.openclaw/workspace/kalshi/ (live_trader.py, executor.py)
+- **Account balance:** ~$100 (split $50 exchange_index=0 + $50 exchange_index=2, see 2026-09-04 incident)
+- **Trade size:** $4 (TARGET_DOLLAR in executor.py — memory had this wrong as $5)
+- **Strategy:** YES-biased, 15-min BTC contracts on Kalshi (exchange_index=2 = Predictions shard)
+
+### Core Stats (as of 2026-08-26)
+- 424 resolved trades (Mar–Aug 2026)
+- Overall win rate: 85.1% | In-filter win rate: 95.1%
+- Total PnL: $120.31
+- Kelly fraction: 0.75 → Kelly optimal bet ~$75 (stay conservative at $4)
+
+### 2026-09-04 Incident: trader down 11 days
+- Last successful trade: 2026-08-24 17:45 CDT
+- Root cause: `executor.py` wasn't sending `exchange_index` in V2 order body. Kalshi defaulted to 0, but BTC markets live on exchange_index=2 (Predictions shard). Result: `user_not_found` on every order attempt from Aug 24 onwards.
+- Fix: Added `EXCHANGE_INDEX = 2` constant in executor.py, included in data dict of every order.
+- Did NOT change: endpoint path, signing scheme (RSA-PSS with KALSHI-ACCESS-KEY was already correct).
+- Captain changed Kalshi keys Sept 1 thinking that was the issue — keys were fine. Wasted ~$1 in shard-transfer fees.
+- Lesson: TEST order placement before concluding auth/keys are broken. /markets endpoint returns 200 without validating auth.
+- Fix verified end-to-end 2026-09-04 16:04 CDT via manual `--once` run.
+
+### Filters (live_trader.py)
+- **Hour filter:** {8, 9, 10, 12, 18, 20, 21, 22, 23} CDT — strongest signal, 95% WR in-filter vs 77% out
+- **Day filter:** {Mon, Tue, Thu, Fri} CDT — updated 2026-08-26 (removed Sat, added Thu)
+- **Entry cap:** YES_ENTRY_CAP = 0.90 (0.9+ entries are negative EV)
+- **Price floor:** 0.50 minimum entry
+
+### Key Findings
+- Hour filter dominates everything — day filter is secondary cleanup
+- Best hours: 8AM (100% WR, $1.34 avg), 20-21 (100% WR each)
+- Worst hour: 13 CDT (58% WR, -$0.83 avg)
+- ML model v2 NOT adding alpha — drop or retrain
+- Thursday is best day (93% WR, +$61 PnL all-time)
+- Saturday is worst day (54% WR, -$20 PnL all-time)
+
+### Action Items
+- [ ] Monitor Thursday performance after adding to filter
+- [ ] Consider adding hour 19 to filter (92% WR, +$1.49)
+- [ ] Retrain or replace ML model v2 (not adding alpha)
+- [ ] Step size to $10 when account > $200
+- [ ] **Filter backtest against market_history.json — deferred to week of 2026-09-07** (initial analysis 2026-09-04 on 150 resolved trades suggested: drop hours 8/9/10, add 14/15, swap Thu→Sat. Needs backtest validation before touching live_trader.py.)
+
+## Alpaca Bull Put Spread Paper Trader (v2 — 2026-09-29) <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+- File: `~/.openclaw/workspace/trading/alpaca_paper_trader.py` (28.7KB, 726 lines, 27 fns)
+- Cron: **PAUSED** (line commented out, awaiting Captain sign-off to re-enable)
+- Strategy: $5-wide bull put spreads on bullish stock-scanner signals
+
+### Bug fixes vs v1
+1. `realized_pnl` formula: dropped bogus `- max_loss` term (was making losses look ~100x worse)
+2. SL threshold: now 50% of max_loss (was 2x credit — mathematically wrong, fired way too early)
+3. Entry filter: rejects negative credit or sub-$0.30/share spreads (was entering debits)
+4. DTE filter: 7-21 days (was unrestricted — many 0-2 DTE trades got crushed at expiry)
+5. Stats block: now computed and saved on every `save_log()` (was stale, never written back)
+6. Data source: Alpaca option chain primary, yfinance fallback (was yfinance only — stale bid/ask)
+
+### Backtest of v2 entry filters against v1 live history
+- v1 entered: 16 trades, total −$249.22 (corrected PnL, not stored buggy)
+- v2 would have entered: **1 trade** (ALL 9/4), total **−$47.50**
+- 15/16 trades blocked at entry (13 by DTE, 6 by credit, 4 by both)
+- Honest verdict: still negative, but **80% smaller loss**. Strategy fundamentals (signal quality, holding losers) need separate work.
+
+### Action items
+- [ ] **Get Captain sign-off before re-enabling cron**
+- [x] Widen spreads to $10 (done 2026-09-29 — `SPREAD_WIDTH = 10`)
+- [x] Tune scanner: RSI 40-70 → 55-65, vol 1.2x → 1.0x (done 2026-09-29)
+- [ ] Volume filter still too tight on opening-drive days — pending decision on time-of-day override vs drop-to-0.5x vs wait
+- [ ] Earnings filter — deferred (would add 30 extra yfinance calls/scan)
+
+## Alpaca v2 Trading System (LIVE - primary trading system) <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+**Location:** `~/.openclaw/workspace/trading/v2/` | **State:** running, 3 strategies loading clean
+**Cron:** trader `*/30 8-14 * * 1-5` | intraday `*/5 8-15 * * 1-5` | watchdog `*/15 8-14 * * 1-5` | integrity check `30 23 * * *`
+
+**Strategies:** `rsi_stock` (scanner bridge), `vix_spread_matrix` (VIX-regime SPY spreads), `spy_intraday_meanrev` (SPY scalps)
+
+### Architecture <!-- project: github.com/agenteagle0001/trading-scripts -->
+```
+bullish scanner (agents/stock-scanner/) -> scan file -> rsi_stock bridge -> v2 trader -> Alpaca paper
+```
+The two systems were **disconnected 10/23 to 11/02**: rsi_stock computed its own RSI<35 signal, which never fired and was mutually exclusive with the scanner's RSI 40-70 band. Bridge shipped 10/23.
+
+### Four bugs found and fixed 2026-11-02 <!-- project: github.com/agenteagle0001/trading-scripts -->
+1. **Strategy tags did not persist across process restarts.** trader.py is a fresh process every 30 min; the registry rebuilt from Alpaca with `strategy=None`, so `manage()` bailed early. Result: **exits never fired** and `by_strategy()` always returned `[]`, so the duplicate-symbol and max_positions guards were blind. Fix: trader.py re-tags open positions from journal.json at startup.
+2. **Journal close was never wired.** Exits did not call `record_close()`, so stats stayed at 0 and stale "open" entries lingered. Fix: call it in the exit path.
+3. **Journal multi-lot close.** One position can be several buy fills while the broker holds a single position. `record_close()` now closes all lots and allocates P&L pro-rata by qty.
+4. **Scanner parser format change.** The scanner moved from legacy `MRVS` flags to a `Pass YES/NO` column. The parser only understood legacy and returned `[]` on every current scan, meaning **zero stock entries since 10/23**. Fix: dual-format parser.
+
+### Performance <!-- project: github.com/agenteagle0001/trading-scripts -->
+- **TSLA: +$1,500.30 realized** (bought 39 @ $373.59 on 10/23, sold @ $412.06 on 11/02). It ran to +10.5% because exits were broken (bug 1).
+- Journal: 3 wins / 0 losses, total_pnl $1,500.30
+- Equity $24,583. Positions: COST 4, PEP 36, PYPL 87, SPY 1.41
+
+### Scanner→bridge format contract — pin it with a test (fixed 2026-11-23) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The `rsi_stock` bridge reads the bullish scan file for qualified names. **A scan format change that the parser does not understand fails SILENTLY** — the bridge returns `[]`, the trader logs `tick complete`, and it simply never buys anything.
+
+- **11/02:** scanner moved legacy `MRVS` flags → trailing `YES/NO`. Parser only understood legacy → zero stock entries until fixed (bug 4 above).
+- **11/12:** scanner moved `YES/NO` → trailing `N/4`. Parser not updated → **19 scan files with real 4/4 setups (AMD, AVGO, DIS) silently ignored from 11/12 to 11/20.** Fixed 11/23 (commit `b57220b`); bridge now handles all three formats.
+- **Rule:** a parser that "supports N formats" is not a fix. Add the format to `trading/v2/scripts/test_scan_parser.py`, which replays every historical scan file and asserts the parsed set equals the file's own 4/4 column. Run it after any scanner output change.
+- **Also fixed 11/23:** the scanner evaluated MACD/RSI/RS against today's *in-progress* bar while volume used the completed bar, so criteria drifted between hourly runs (DIS went 4/4 → 3/4 in one afternoon). All criteria now use the last COMPLETED daily bar. And the volume projection was multiplying a 2-minute volume sliver by ~195x (reported `25x` for AVGO) — now `n/a` until 45 min into the session. VOLx is the real signal.
+
+### Volume filter: keep it strict <!-- project: github.com/agenteagle0001/trading-scripts -->
+Backtest of 10 near-miss names (passed 3 of 4 filters, failed volume only) from 10/13 to 11/02: **20% WR, -$76.85**. Low-volume bullish signals are noise. **Keep volume at 1.0-1.2x.** Relaxing it was a net loss (AMAT alone -15.3%). For more signals, add a TREND filter (price above 20d MA), not a volume relaxation.
+
+### Kalshi BTC strategy (hours widened 2026-10-09) <!-- project: github.com/agenteagle0001/trading-scripts -->
+- **Hour filter CHANGED** to `{1,2,3,4,8,9,10,12,13,14,15,17,20,22,23}` (was `{8,9,10,12,18,20,21,22,23}`)
+- Reason: across 520 resolved trades, in-filter was 81.4% WR / +$28 while out-of-filter was 86.8% WR / +$110. The old filter excluded better hours and included hour 18 (57.9% WR, -$15.75).
+- Day filter unchanged `{0,1,3,4}` (Mon/Tue/Thu/Fri). Sun correctly excluded (53.8% WR).
+- Trade size $4 fixed (`TARGET_DOLLAR = 4.00` in executor.py)
+- **Oct 2026 was -$8.31, first losing month since June.** Watch whether the widened hours recover it.
+
+## Cross-session coordination <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+Two OpenClaw sessions work on this system without seeing each other. Coordination layer:
+- **`TRADING_STATE.md`** - shared trading state, both sessions read on startup
+- **`TODO.md`** - durable pending items plus the no-followup-promises rule
+- **`memory/YYYY-MM-DD.md`** - daily logs
+- **OpenClaw goal** `00d01e97-0b58-4172-8415-5163513b8e54` - tracks the 6 open decisions so they survive context resets
+- **Rule:** batch work into one turn, OR say "stopping here, picking up next session start". NEVER promise "one sec" - there is no mechanism forcing a return. Broken 3 times on 2026-09-29.
+
+**Lesson:** the crontab was silently reverted twice (10/01, 10/07) by an unknown actor, each time wiping hours of work. `crontab_integrity_check.py` alerts on drift but does NOT restore - something else was re-capturing the baseline. **Always verify that a "known good" config actually points at files that exist before believing it.**
+
 ## Todo
 
 - [ ] Test and verify Telegram integration (done)
 - [ ] Update SOUL.md with these nuances
+- [ ] Decide: v2 crontab integrity check - alarm-only or authoritative?
+- [ ] SPY ML retrain (model is 189 days stale)
+- [ ] Volume filter - keep 1.0-1.2x per backtest; consider a trend filter for more signals
+- [ ] Review rsi_stock TP/SL bands (8% TP / 4% SL / 4% trail) now that the bridge fires
+- [ ] Git repo for trading-scripts (no version control, and the crontab was reverted twice)
 
 ---
 
-_Last updated: 2026-04-03_
+_Last updated: 2026-11-02 (v2 trading system live; 4 correctness bugs fixed; TSLA +$1,500 realized)_

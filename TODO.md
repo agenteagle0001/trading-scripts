@@ -1,0 +1,183 @@
+# TODO.md — Workspace-Level Pending Items
+
+> Durable task list. Read at the top of every session. Anything committed to that
+> doesn't finish same-turn goes here. See "Follow-up discipline" below.
+
+## The no-followup-promise rule
+
+Promises without infrastructure become broken promises. Three failures in one day
+(2026-09-29) cost the Captain real time. The rules:
+
+1. **Batch it** — finish in this turn (preferred for < 5 tool calls)
+2. **Explicit handoff** — say "stopping here, picking up at next session start"
+3. **Never** — promise "one sec" or "be right back"
+
+Corollary: **if a turn gets cut off, the next turn must open with the unfinished
+work**, not with a fresh question. Check this file first.
+
+---
+
+## Current trader state (2026-11-23 08:30 CT)
+
+| System | Status | Cron |
+|---|---|---|
+| Alpaca v2 trader (`trading/v2/trader.py`) | ✅ healthy, 3 strategies loading | `*/30 8-14 * * 1-5` |
+| v2 intraday runner (SPY scalps) | ✅ healthy | `*/5 8-15 * * 1-5` |
+| v2 watchdog | ✅ running | `*/15 8-14 * * 1-5` |
+| Kalshi BTC trader | ✅ running | `*/5 * * * *` |
+| Kalshi retrain | ✅ weekly Monday | `0 0 * * 1` |
+| Bullish scanner | ✅ hourly via scheduled automation | (platform) |
+
+**Live positions:** none | buying_power $99,356 | $0 exposure
+**Journal:** 10 closed trades, 7 wins / 3 losses, total_pnl $1,714.91
+
+⚠️ **The scanner→bridge was blind 11/12–11/20** (19 scans with real 4/4 setups
+silently ignored). Fixed 11/23. See "2026-11-23" under Done.
+
+---
+
+## Done
+
+### 2026-11-23 — scanner→bridge was silently blind for 8 days (commit `b57220b`) <!-- project: github.com/agenteagle0001/trading-scripts -->
+- [x] **Bridge parses the v8 `N/4` scan format.** The scanner changed format on
+      11/12; the bridge wasn't updated and returned `[]` on every scan. **19 scan
+      files with real 4/4 setups (AMD, AVGO, DIS) were ignored from 11/12 to
+      11/20.** Trader logged `tick complete` every 30 min and never bought
+      anything. Same failure class as the 11/02 parser bug.
+- [x] **Scanner uses the last COMPLETED daily bar for every criterion.** MACD/RSI/RS
+      previously used today's in-progress bar while volume used the completed bar,
+      so criteria drifted between hourly runs (DIS went 4/4 → 3/4 in one afternoon).
+- [x] **Volume projection suppressed until 45 min into the session.** At 2 min in it
+      multiplied a volume sliver by ~195x and reported `25x` for AVGO. Now `n/a`.
+- [x] **Scan files state `signal bar` and `live px` separately.**
+- [x] **`.gitignore` now excludes `trading/secret_config.py`, `trading/secret_data/`
+      and venvs** — they held live Alpaca API keys and were untracked but NOT ignored,
+      so `git add trading/` would have committed credentials.
+- [x] **Added `trading/v2/scripts/test_scan_parser.py`** — pins the bridge to all three
+      scan formats and replays every historical scan file. Run it after any scanner
+      output change.
+- [ ] **Captain decision:** replay the 19 missed setups (AMD/AVGO 11/12–13, DIS
+      11/18–19) against the completed-bar criteria to see whether the bridge fix
+      would have produced entries worth taking. Deferred — needs a fixed trade set
+      and forward prices, not a before/after comparison.
+
+### 2026-11-02 — v2 trader correctness fixes (all verified live)
+- [x] **Strategy tag restore** — `trader.py` now reads `journal.json` at startup and
+      re-tags open positions. Before: `position.strategy` was `None` every tick, so
+      `manage()` bailed early → **exits never fired** and `by_strategy()` always
+      returned `[]` → duplicate/max_positions guards were blind.
+- [x] **Journal close wired** — `trader.py` exit path now calls `journal.record_close()`.
+      Before: exits never journaled → stats stuck at 0, stale "open" entries lingered.
+- [x] **Journal multi-lot close** — `record_close()` closes ALL open lots for a symbol
+      and allocates P&L pro-rata by qty (no double-counting).
+- [x] **Scanner parser: dual format** — handles NEW `Pass YES/NO` column format AND
+      legacy `MRVS` flags format. Before: parser only understood legacy → returned `[]`
+      on every current scan → zero stock entries since 10/23.
+- [x] **Stale TSLA journal cleanup** — 3 orphaned 10/23 lots closed at $500.10 each.
+- [x] **TSLA exited** — sold 39 @ $412.06, **realized +$1,500.30** (take-profit +8%).
+
+### 2026-10-23 — scanner → rsi_stock bridge
+- [x] `rsi_stock._scan()` reads scanner qualified names (was: RSI<35 mean-reversion,
+      which never fired and was mutually exclusive with scanner's RSI 40-70 band)
+- [x] Duplicate-symbol guard
+- [x] Sector cap `MAX_PER_SECTOR = 2`
+
+### 2026-10-12 — vix_spread_matrix Alpaca chain fix
+- [x] Strike selection now queries Alpaca's real option chain (was: yfinance price +
+      manual OCC construction → synthetic symbols → 404s)
+- [x] `sys.path` fix so `trading.secret_config` import resolves (4× dirname, not 3×)
+
+### 2026-10-07/09 — simple traders (telegram session domain)
+- [x] SPY trader delta-based selection (NEAR=0.30 / FAR=0.15)
+- [x] yfinance option-chain fallback REMOVED — Alpaca only
+- [x] Spread width validation ($3–$20), delta match tolerance 0.10
+- [x] Watchdog syntax fix + TRADER_ALERTS_CHAT_ID env var
+- [x] Kalshi hour filter revised 2026-11-13: {1,2,4,9,12,13,14,15,17,20,22} (dropped 3,8,10,23)
+- [x] Kalshi day filter revised 2026-11-13: {0,1,2,3,4} (added Wed, kept Mon)
+      (data showed out-of-filter 86.8% WR vs in-filter 81.4% — filter was hurting)
+- [x] Volume filter KEPT at 1.0–1.2× (backtest: relaxing → 20% WR, −$76.85)
+
+### 2026-09-30 — v2 system migration
+- [x] Real trader cron lines restored (were pointing at nonexistent `trading/v2/` paths)
+- [x] `trading/watchdog.py` created (Telegram alert on stale logs)
+- [x] Cross-session coordination: `TRADING_STATE.md` shared state file
+
+---
+
+## Open
+
+> Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
+
+### Needs Captain decision
+- [ ] **Re-enable / confirm v2 crontab integrity check** — `crontab_integrity_check.py`
+      runs nightly 23:30 and compares against a baseline. It alerts on drift but does NOT
+      restore. Baseline was re-captured 10/07 (by unknown actor) which is what reverted the
+      real trader lines. Decide: keep as alarm-only, or make it authoritative.
+- [ ] **SPY ML retrain cron** — still paused. Model is 189 days stale (train_final.py).
+      Decide whether to retrain + re-enable, or leave v2 off the ML path entirely.
+- [ ] **Volume threshold** — data says keep 1.0–1.2×. But 0/30 days dominate.
+      Alternative to explore: trend filter (price > 20d MA) instead of volume relaxation.
+- [ ] **TP/SL review for the new rsi_stock** — currently 8% TP / 4% SL / 4% trail.
+      TSLA ran +10.5% before exits were broken, so the band is untested against real signals.
+
+### Housekeeping
+- [x] **Instagram duplicate background** (fixed 2026-11-19): pool exhausted to 0 unused and
+      `auto_replenish()` only warned instead of fetching. Fixed LRU ordering + skip-previous
+      in `select_background()`, made `auto_replenish()` actually fetch, added 6:30am cron.
+      Pool 120 -> 177.
+- [x] **Bug #5 — peak_price didn't persist across process restarts** (fixed 2026-11-04):
+      trailing stop was measuring from entry, not the real high-water mark, making it a
+      duplicate of the fixed stop-loss. Fix: `Journal.update_peak()` + restore in trader.py.
+- [x] **Bug #6 — orphan SPY position with NO active exit** (fixed 2026-11-04): intraday runner
+      had no broker reconciliation, so state/broker drift left 3.01 shares unmanaged.
+      Fix: `reconcile_state_with_broker()` at top of every run_tick(). Verified closed.
+- [ ] **rsi_stock sizing vs budget mismatch** (found 2026-11-03): `position_size_dollars: 5000`
+      fixed × 4 positions ≈ $20k, but the 25% budget cap scales with buying power (~$18k).
+      The strategy fills to its cap and the 5th slot is always denied (WFC today). Risk layer
+      is working correctly — decide whether position size should scale with BP instead.
+- [ ] `trading/watchdog.py` (telegram session) is orphaned — crontab now points at
+      `trading/v2/scripts/watchdog.py` instead. Decide: delete mine, or keep as fallback.
+- [ ] Kalshi October was −$8.31 (first losing month since June). Watch whether the
+      revised hour/day filters (shipped 2026-11-13) recover it.
+- [x] Kalshi $0.90 cap enforcement on the mispricing-override path — SHIPPED 2026-11-13.
+      Tier-3 returned True on the override BEFORE checking the cap, letting $0.95-$1.00
+      contracts in (65 trades, 96.9% WR, -$1.66 net). Cap checks now run first, on both
+      YES and NO paths. Worth +$7 all-history, avg/trade +$0.453→+$0.560.
+- [x] Kalshi sizing display lie — SHIPPED 2026-11-13. `live_trader.MAX_LOSS_PER_TRADE=2.50`
+      was display-only; `executor.TARGET_DOLLAR=4.00` actually sized orders. Logs
+      understated real per-trade risk by ~60% (observed worst loss -$4.53). Now imported
+      from executor as single source of truth.
+- [ ] Kalshi TARGET_DOLLAR=$4.00 → $2.50: halves max win AND max loss per trade.
+      A single loss goes from 56% of an avg week to ~35%. Risk-scale decision, not edge.
+      Only 2 of 19 -$4+ losses had entry >=$0.90, so the price cap does NOT fix this.
+- [ ] Kalshi daily loss cap: backtest showed marginal/negative value once hours fixed
+      (all-history +$152.79 at cap -$4 vs +$164.49 uncapped, maxDD only -$13.85 vs -$14.45).
+      Probably skip.
+
+### Future (Phase 2)
+- [ ] Earnings-date filter for scanner (skipped — extra yfinance load)
+- [ ] Scanner RSI auto-tuning from recent distribution
+- [ ] Git repo for trading-scripts (currently no version control → risky)
+
+---
+
+## Change Log
+
+- **2026-11-19 07:20** — telegram session: Instagram duplicate background fixed. Pool had
+  exhausted to 0 unused (120/120 used) and nothing ever replenished it — `auto_replenish()`
+  only warned, and no fetch cron existed. Three compounding bugs: (1) pool exhaustion,
+  (2) `mark_background_used()` didn't reorder on reuse so there was no LRU signal,
+  (3) exhausted-pool fallback picked arbitrarily. Fixed: LRU ordering + explicit skip of
+  previous post's background, `auto_replenish()` now actually fetches, new 6:30am replenish
+  cron. Pool 120 -> 177 (62 unused).
+
+- **2026-11-04 13:55** — telegram session: exit-criteria review found 2 more bugs (peak_price
+  persistence, orphan SPY position). Both fixed and verified live. Orphan closed at +0.33%.
+- **2026-11-03 13:45** — telegram session: first full day with 11/02 fixes live. KO entered at
+  09:00 CT via scanner bridge. All ticks clean. Noted rsi_stock sizing-vs-budget mismatch.
+- **2026-11-02 10:30** — telegram session: v2 correctness fixes shipped + verified live.
+  TSLA exited +$1,500.30. PEP/PYPL/COST entered via the now-working scanner bridge.
+- **2026-10-30 08:45** — telegram session: updated after main-session handoff.
+- **2026-10-23 09:09** — telegram session: scanner parser fixed, bridge firing.
+- **2026-10-12 10:48** — telegram session: vix_spread_matrix chain fix verified.
+- **2026-09-30 13:30** — telegram session: created this file + cross-session protocol.
