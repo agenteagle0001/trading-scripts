@@ -36,6 +36,18 @@ def _check_option_liquidity(broker, symbol: str, cfg: OptionLiquidityConfig) -> 
         return LiquidityCheck.fail(f"Could not fetch snapshot: {e}")
 
 
+def _filter_pending(proposals, open_symbols: set):
+    """Drop proposals for symbols that already have a working order.
+
+    A pending order is not a position, so the strategy's own duplicate-symbol
+    guard (which reads filled positions) cannot see it. Without this, every
+    tick re-proposes the same symbol and each unfilled order stacks another
+    one (2026-11-26: DIS 4/4, order sat 'accepted' unfilled, and the next
+    tick would have bought it again).
+    """
+    return [p for p in proposals if p.symbol not in open_symbols]
+
+
 def load_strategies(config: dict, universe: dict) -> list:
     """Discover enabled strategies from config. Each strategies/<name>.py exposes a Strategy subclass."""
     strategies = []
@@ -137,8 +149,22 @@ def main():
     registry.sync_from_broker(broker)
 
     # 3. Evaluate strategies for new entries
+    # Symbols with an open (unfilled) order must not receive a SECOND order.
+    # An unfilled order is not a position, so the strategy-level duplicate
+    # guard cannot see it — without this, every tick stacks another order on
+    # the same symbol (2026-11-26: DIS bought 39 at 08:33 CT, order sat
+    # 'accepted' unfilled, and the 09:30 tick would have submitted a second
+    # 39-share buy for the same signal).
+    try:
+        open_symbols = {o.get("symbol") for o in broker.get_orders(status="open") if o.get("symbol")}
+    except Exception as e:
+        print(f"[trader] WARN: could not fetch open orders ({e}) — pending-order check skipped")
+        open_symbols = set()
+    if open_symbols:
+        print(f"[trader] open orders pending: {sorted(open_symbols)}")
+
     for strat in strategies:
-        proposals = strat.evaluate(registry)
+        proposals = _filter_pending(strat.evaluate(registry), open_symbols)
         for prop in proposals:
             # Option-liquidity check for option symbols (heuristic: contains expiry digits)
             if _looks_like_option(prop.symbol):
@@ -167,6 +193,9 @@ def main():
             ok = "id" in result and not result.get("error")
             print(f"[trader] {'OK' if ok else 'FAIL'} entry {prop.symbol} ({strat.name}): {result}")
             if ok:
+                # Mark as pending so a second strategy in this same tick
+                # cannot also buy the same symbol.
+                open_symbols.add(prop.symbol)
                 journal.record_open({**prop.__dict__, "order_id": result.get("id")})
 
     print(f"[trader] tick complete\n")
