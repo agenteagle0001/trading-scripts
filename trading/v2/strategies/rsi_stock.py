@@ -9,7 +9,9 @@ band. Replaced 2026-10-23 with a scanner bridge.
 Guards: duplicate-symbol (never buy a symbol already held), max-N per sector.
 """
 import glob
+import json
 import os
+import re
 import time
 
 import pandas as pd
@@ -20,6 +22,14 @@ from strategies.base import Strategy, TradeProposal
 SCAN_DIR = "/home/colton/.openclaw/workspace/agents/stock-scanner/scans"
 MAX_SCAN_AGE_HOURS = 2.0   # reject scans older than this
 MAX_PER_SECTOR = 2         # max concurrent positions per sector
+
+# Ranked table emitted by the dated scanner scripts (2026-11-26+):
+#   "DIS 125.60 68.9 22.39% 1.52x 82.6 4/4 [MRVR] bull cross (recent)"
+# Groups: sym, price, rsi, rs%, vol, score, npass, [flags]. The bracketed
+# flag block is unique to this layout and pins the N/4 token's position.
+_TERSE_RANKED_RE = re.compile(
+    r"^([A-Z]{1,5})\s+([\d.]+)\s+([\d.]+)\s+([+-]?[\d.]+)%\s+([\d.]+)x\s+([\d.]+)\s+(\d)/4\s+\[[A-Z\-]+\]"
+)
 
 # Sector map for concentration guard
 SECTOR_MAP = {
@@ -128,7 +138,14 @@ class RSIStockStrategy(Strategy):
     def _read_scanner_qualified(self) -> list:
         """Parse the latest bullish scan, return [(sym, score, price)] for
         symbols that cleared all 4 filters. Rejects stale scans.
+
         Handles all known scan table formats (see formats below).
+
+        WHY THE JSON SIDECAR IS TRIED FIRST: the scan is produced by a
+        scheduled agent that may emit any text layout it likes (four
+        layouts have appeared since 2026-10). The sidecar, when present,
+        is machine-readable and carries an explicit `qualifies` flag, so it
+        is the only stable contract. Text parsing is the fallback.
         """
         try:
             files = sorted(glob.glob(f"{SCAN_DIR}/*_bullish.txt"))
@@ -141,6 +158,21 @@ class RSIStockStrategy(Strategy):
             if age_hours > MAX_SCAN_AGE_HOURS:
                 return []
 
+            # --- Preferred: machine-readable sidecar ---
+            sidecar = os.path.splitext(latest)[0] + ".json"
+            if os.path.exists(sidecar):
+                try:
+                    with open(sidecar) as f:
+                        data = json.load(f)
+                    hits = [(r["symbol"], float(r["score"]), float(r["price"]))
+                            for r in data.get("results", [])
+                            if r.get("qualifies") or r.get("n_pass") == 4]
+                    if hits:
+                        hits.sort(key=lambda x: x[1], reverse=True)
+                        return hits[:5]
+                except Exception as e:
+                    print(f"[rsi_stock] WARN: could not read scan sidecar {sidecar}: {e}")
+
             with open(latest) as f:
                 content = f.read()
 
@@ -148,6 +180,17 @@ class RSIStockStrategy(Strategy):
             for line in content.split("\n"):
                 parts = line.split()
                 if len(parts) < 6:
+                    continue
+
+                # --- terse ranked table with pass flags (2026-11-26+) ---
+                # e.g. "DIS 125.60 68.9 22.39% 1.52x 82.6 4/4 [MRVR] bull cross (recent)"
+                # The "[MRVR]" bracket is what makes this unambiguous — it is
+                # only present in this layout, and it pins the N/4 token's
+                # position instead of relying on it being last.
+                m = _TERSE_RANKED_RE.match(line)
+                if m:
+                    if m.group(7) == "4":
+                        qualified.append((m.group(1), float(m.group(6)), float(m.group(2))))
                     continue
 
                 # --- v8 format (2026-11-12+): trailing "Score N/4" ---
@@ -195,6 +238,19 @@ class RSIStockStrategy(Strategy):
                     # All 4 flags present = qualified (M=macd, R=rsi, V=vol, S=rs>spy)
                     if all(f in flags for f in "MRVS"):
                         qualified.append((sym, score, price))
+
+            # --- Never fail silently ---
+            # If the file advertises a 4/4 pass but we extracted nothing,
+            # we are looking at a layout we do not understand, and a real
+            # signal is being dropped. Say so loudly: the 11/12-11/20 outage
+            # was 8 days of this returning [] with no signal at all, and a
+            # warning is the only thing that would have surfaced it.
+            # (Only "4/4" counts — a file full of 3/4 names is a normal
+            # no-setup day and must not warn.)
+            if not qualified and re.search(r"\b4/4\b", content):
+                print(f"[rsi_stock] WARN: scan file {os.path.basename(latest)} contains a 4/4 pass "
+                      f"but no qualified name was parsed — unknown layout, "
+                      f"signals will be MISSED (0 of {len(files)} files scanned)")
 
             qualified.sort(key=lambda x: x[1], reverse=True)
             return qualified[:5]

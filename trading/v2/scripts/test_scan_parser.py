@@ -21,7 +21,10 @@ three formats is not enough — the formats have to be pinned by a test.
 Run:  python3 trading/v2/scripts/test_scan_parser.py
 Exit code 0 = pass, 1 = fail.
 """
+import contextlib
 import glob
+import io
+import json
 import os
 import re
 import shutil
@@ -158,6 +161,85 @@ for name, content, want in (
         rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS = old_dir, old_max
         shutil.rmtree(tmp, ignore_errors=True)
     check(f"{name} format parses", got == want, f"got {got} want {want}")
+
+print("== 2b. terse ranked format with pass flags (2026-11-26+) ==")
+# "DIS 125.60 68.9 22.39% 1.52x 82.6 4/4 [MRVR] bull cross (recent)"
+terse = (
+    "ALL SYMBOLS (ranked, pass count)\n"
+    "DIS       125.60   68.9      22.39%    1.52x    82.6  4/4 [MRVR]  bull cross (recent)\n"
+    "COST     1086.81   70.2      21.07%    1.01x    45.3  1/4 [---R]  below signal\n"
+    "KO         97.59   58.9      13.59%    1.21x    43.3  3/4 [-RVR]  below signal\n"
+    "NVDA      149.30   37.5     -23.48%    1.04x     0.9  0/4 [----]  below signal\n"
+)
+_tmp = tempfile.mkdtemp()
+with open(os.path.join(_tmp, "20260101_0000_bullish.txt"), "w") as f:
+    f.write(terse)
+_old_dir, _old_max = rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS
+rsi.SCAN_DIR = _tmp
+rsi.MAX_SCAN_AGE_HOURS = 10 ** 6
+try:
+    _got = _STRAT.__new__(_STRAT)._read_scanner_qualified()
+finally:
+    rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS = _old_dir, _old_max
+    shutil.rmtree(_tmp, ignore_errors=True)
+check("terse format: only the 4/4 name is returned",
+      _got == [("DIS", 82.6, 125.6)], f"got {_got}")
+
+print("== 2c. JSON sidecar is preferred (machine-readable contract) ==")
+_tmp = tempfile.mkdtemp()
+with open(os.path.join(_tmp, "20260101_0000_bullish.txt"), "w") as f:
+    f.write("unparseable layout that yields nothing\n")
+with open(os.path.join(_tmp, "20260101_0000_bullish.json"), "w") as f:
+    json.dump({"results": [
+        {"symbol": "DIS", "price": 125.6, "score": 82.6, "n_pass": 4, "qualifies": True},
+        {"symbol": "KO", "price": 97.59, "score": 43.3, "n_pass": 3, "qualifies": False},
+    ]}, f)
+_old_dir, _old_max = rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS
+rsi.SCAN_DIR = _tmp
+rsi.MAX_SCAN_AGE_HOURS = 10 ** 6
+try:
+    _got = _STRAT.__new__(_STRAT)._read_scanner_qualified()
+finally:
+    rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS = _old_dir, _old_max
+    shutil.rmtree(_tmp, ignore_errors=True)
+check("sidecar: qualified name found even when text layout is unknown",
+      _got == [("DIS", 82.6, 125.6)], f"got {_got}")
+
+print("== 2d. unknown layout containing a 4/4 warns instead of failing silently ==")
+_tmp = tempfile.mkdtemp()
+with open(os.path.join(_tmp, "20260101_0000_bullish.txt"), "w") as f:
+    f.write("SOME TOTALLY NEW LAYOUT 4/4 99.9 SOMETHING\n")
+_old_dir, _old_max = rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS
+rsi.SCAN_DIR = _tmp
+rsi.MAX_SCAN_AGE_HOURS = 10 ** 6
+_buf = io.StringIO()
+try:
+    with contextlib.redirect_stdout(_buf):
+        _got = _STRAT.__new__(_STRAT)._read_scanner_qualified()
+finally:
+    rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS = _old_dir, _old_max
+    shutil.rmtree(_tmp, ignore_errors=True)
+_out = _buf.getvalue()
+check("unparseable 4/4 returns no names (correct)", _got == [], f"got {_got}")
+check("unparseable 4/4 emits a WARN (not silent)",
+      "WARN" in _out and "4/4" in _out, f"stdout={_out[:200]!r}")
+
+print("== 2e. a normal no-setup day does NOT warn ==")
+_tmp = tempfile.mkdtemp()
+with open(os.path.join(_tmp, "20260101_0000_bullish.txt"), "w") as f:
+    f.write("KO          97.59   58.9      13.59%    1.21x    43.3  3/4 [-RVR]  below signal\n")
+_old_dir, _old_max = rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS
+rsi.SCAN_DIR = _tmp
+rsi.MAX_SCAN_AGE_HOURS = 10 ** 6
+_buf = io.StringIO()
+try:
+    with contextlib.redirect_stdout(_buf):
+        _got = _STRAT.__new__(_STRAT)._read_scanner_qualified()
+finally:
+    rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS = _old_dir, _old_max
+    shutil.rmtree(_tmp, ignore_errors=True)
+check("3/4-only day returns nothing", _got == [], f"got {_got}")
+check("3/4-only day does NOT warn", "WARN" not in _buf.getvalue(), f"stdout={_buf.getvalue()[:200]!r}")
 
 print("== 3. non-4/4 rows are never returned ==")
 tmp = tempfile.mkdtemp()
