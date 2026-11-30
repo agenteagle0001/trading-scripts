@@ -84,6 +84,26 @@ class Broker:
         r.raise_for_status()
         return r.json() or []
 
+    def get_session(self, date_str: str) -> Optional[dict]:
+        """Regular-session hours for a date, in Eastern time.
+
+        Returns {"open": "09:30", "close": "16:00"} for a trading day, or
+        None when the date has no calendar row (holiday / market closed).
+        Half days come back with an early "close" (e.g. "13:00").
+
+        This is the authoritative source for session hours. Hardcoded clocks
+        cannot know that Friday after Thanksgiving closes at 1pm ET.
+        Raises on transport errors so callers can tell "closed" apart from
+        "could not check".
+        """
+        r = self._req("GET", "/v2/calendar", params={"start": date_str, "end": date_str})
+        r.raise_for_status()
+        rows = r.json() or []
+        if not rows:
+            return None
+        row = rows[0]
+        return {"open": row.get("open"), "close": row.get("close")}
+
     def get_option_chain(self, symbol: str) -> dict:
         r = self._req("GET", f"/v2/options/{symbol}")
         r.raise_for_status()

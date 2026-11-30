@@ -16,8 +16,35 @@ from core.journal import Journal
 from core.options_filter import LiquidityCheck, OptionLiquidityConfig, check_option_liquidity
 from core.positions import PositionRegistry
 from core.risk import RiskConfig, RiskLayer
+from core.session import CENTRAL, in_session, session_window
 from core.universe import filter_by_strategy, load_universe, sector_for
 from strategies.base import Strategy
+
+
+def _session_allows_trading(broker, now) -> bool:
+    """True only while the regular session is open.
+
+    The trader ticks on cron every 30 min from 08:00 to 14:30 CT regardless
+    of holidays or half days, so without this it submits orders into a
+    closed market. Alpaca accepts those and fills them at a later open, at a
+    price nothing validated: on 2026-11-26 (Thanksgiving) a DIS 4/4 buy
+    was submitted into a market that never opened, and sat 'accepted'
+    overnight until the next morning's open.
+
+    It also lets a stop-loss evaluate against a stale price before the
+    open, which can fire an order that was never meant to.
+
+    Fail closed: a holiday, an off-hours tick, or an unreachable calendar
+    all mean "do not trade".
+    """
+    try:
+        window = session_window(broker, now)
+    except Exception:
+        return False
+    if window is None:
+        return False
+    open_dt, close_dt = window
+    return in_session(now, open_dt, close_dt)
 
 
 def _looks_like_option(symbol: str) -> bool:
@@ -114,6 +141,12 @@ def main():
     print(f"[trader] option liquidity filter: OI>={opt_liq.min_open_interest}, "
           f"spread<={opt_liq.max_bid_ask_pct:.0%}, vol>={opt_liq.min_volume}")
     strategies = load_strategies(config, universe)
+
+    now_ct = datetime.now(CENTRAL)
+    if not _session_allows_trading(broker, now_ct):
+        print(f"[trader] {datetime.now().isoformat()} outside regular session "
+              f"({now_ct.strftime('%H:%M')} CT) — skipping tick")
+        return
 
     print(f"[trader] {datetime.now().isoformat()} tick start")
     print(f"[trader] account buying_power=${buying_power:,.0f}")

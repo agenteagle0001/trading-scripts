@@ -12,12 +12,29 @@ The dashboard's v2trader panel reads /tmp/v2_trader.alert to surface this.
 import os
 import re
 import sys
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 LOG = Path("/tmp/v2_trader.log")
 ALERT = Path("/tmp/v2_trader.alert")
-CENTRAL = timezone(timedelta(hours=-5))
+
+# Real Central time, DST-aware. The old hardcoded -5 offset is Eastern time:
+# in winter it is an hour ahead of Chicago, so this watchdog was watching
+# 07:00-12:59 CT while the trader ran until 14:30 CT — blind for the last
+# 90 minutes of every session.
+CENTRAL = ZoneInfo("America/Chicago")
+
+# The trader runs on cron `*/30 8-14 * * 1-5`, so its ticks land 08:00
+# through 14:30 CT. Mirror that window here (through 14:59 so a missed
+# 14:30 tick is still caught) rather than using an exchange-session window:
+# the trader ticks on holidays too, so its liveness is a cron question,
+# not a market-hours question.
+#
+# Deliberately NO broker/calendar dependency: the watchdog must keep
+# working when the broker is down, which is exactly when it is needed.
+TRADER_WINDOW_START_HOUR = 8
+TRADER_WINDOW_END_HOUR = 15
 STALE_THRESHOLD_MIN = 45
 
 # Patterns that indicate the trader is crashing
@@ -35,7 +52,10 @@ CRASH_PATTERNS = [
 
 def main():
     now = datetime.now(CENTRAL)
-    is_market_hours = now.weekday() < 5 and 8 <= now.hour < 14
+    is_market_hours = (
+        now.weekday() < 5
+        and TRADER_WINDOW_START_HOUR <= now.hour < TRADER_WINDOW_END_HOUR
+    )
 
     if not is_market_hours:
         # Off-hours: if log is >24h old, something is wrong (cron not firing).

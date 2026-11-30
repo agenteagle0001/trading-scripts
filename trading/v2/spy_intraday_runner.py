@@ -10,7 +10,7 @@ Logs to /tmp/spy_intraday.log (set by cron's >> redirect).
 import json
 import os
 import sys
-from datetime import datetime, time, timezone, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -19,13 +19,15 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.broker import Broker
+from core.session import (
+    CENTRAL, eod_exit_time, in_session, session_window,
+)
 from strategies.spy_intraday_meanrev import (
     IntradayState, SpyIntradayMeanRev, compute_rsi,
 )
 
 STATE_FILE = Path("/tmp/spy_intraday_state.json")
 LOG_PREFIX = "[intraday]"
-CENTRAL = timezone(timedelta(hours=-5))
 
 # Error deduplication: suppress repeated identical errors for 5 min
 _ERROR_DEDUPE_SECONDS = 300
@@ -63,33 +65,35 @@ def save_state(state: IntradayState) -> None:
     STATE_FILE.write_text(json.dumps(state.to_dict(), indent=2, default=str))
 
 
-def is_market_hours(now: datetime) -> bool:
-    if now.weekday() >= 5:
-        return False
-    t = now.time()
-    return time(8, 30) <= t <= time(15, 55)
+def is_market_hours(now: datetime, open_dt: datetime, close_dt: datetime) -> bool:
+    """True while the regular session is running.
+
+    Hours come from the broker's calendar, not a hardcoded clock: the close is
+    4pm ET on a normal day but 1pm ET the day after Thanksgiving.
+    """
+    return in_session(now, open_dt, close_dt)
 
 
 def fetch_5min_bars(broker: Broker, symbol: str = "SPY", n_bars: int = 100) -> pd.Series:
-    """Fetch last n 5-min closing prices for symbol. Returns pd.Series of close prices.
+    """Fetch the most recent n_bars 5-min closing prices for symbol.
 
-    Uses limit-based pagination (Alpaca returns the most recent N bars when no
-    start/end is provided). Avoids the start/end parameter because Alpaca's
-    data API has been returning 403 for requests with sub-second precision
-    timestamps in the start/end range.
+    Alpaca's `limit` returns the OLDEST N bars of the available window, not
+    the newest: with limit=100 the series starts at the session's first bar,
+    so once the day has more than N bars the RSI window stops advancing and
+    the signal freezes. Request a full day and keep the tail.
     """
     try:
         bars = broker.get_stock_bars(
             symbol=symbol,
             timeframe="5Min",
-            limit=n_bars,
+            limit=800,
         )
         if not bars:
             return pd.Series(dtype=float)
         df = pd.DataFrame(bars)
-        df["t"] = pd.to_datetime(df["t"])
+        df["t"] = pd.to_datetime(df["t"], utc=True)
         df = df.set_index("t").sort_index()
-        return df["c"].astype(float)
+        return df["c"].astype(float).tail(n_bars)
     except Exception as e:
         log(f"  ERROR fetching bars: {e}")
         return pd.Series(dtype=float)
@@ -179,7 +183,25 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
     # Sync with broker so orphaned positions always have exit logic
     state = reconcile_state_with_broker(broker, state)
 
-    if not is_market_hours(now):
+    # Session hours come from the broker's calendar, so half days (1pm ET the
+    # day after Thanksgiving) and holidays are handled correctly. A fixed
+    # clock cannot know the close moved.
+    try:
+        window = session_window(broker, now)
+    except Exception as e:
+        # Calendar unreachable: fail closed. Not trading is the safe direction,
+        # and an order into a market whose hours we cannot verify is exactly
+        # the failure this gate exists to prevent.
+        log(f"  ERROR: could not read market calendar ({e}) — skipping tick")
+        save_state(state)
+        return
+    if window is None:
+        log("  market closed today (calendar), skipping")
+        save_state(state)
+        return
+    open_dt, close_dt = window
+
+    if not is_market_hours(now, open_dt, close_dt):
         # Off-hours: silent (saves log volume)
         save_state(state)
         return
@@ -207,7 +229,8 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
         log(f"  WARN: could not fetch account: {e}")
 
     # ── EOD exit ──
-    if state.side and now.time() >= time(strategy.eod_exit_hour, strategy.eod_exit_minute):
+    # Flatten before the close, using the calendar's close time.
+    if state.side and now >= eod_exit_time(close_dt):
         log(f"  EOD exit: closing {state.side} {state.qty} @ ~{last_close}")
         try:
             order = broker.submit_order(__import__("core.broker", fromlist=["Order"]).Order(
@@ -216,8 +239,16 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
                 type="market", time_in_force="day",
             ))
             log(f"  EOD order result: {order}")
+            if "id" not in order or order.get("error"):
+                # The exit did not go through. Keep the position so the next
+                # tick retries instead of pretending we are flat.
+                log(f"  EOD exit FAILED: {order}")
+                save_state(state)
+                return
         except Exception as e:
             log(f"  ERROR submitting EOD order: {e}")
+            save_state(state)
+            return
         state.side = None
         state.qty = 0.0
         state.entry_price = 0.0
@@ -262,6 +293,14 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
                 log(f"  exit order: {order}")
             except Exception as e:
                 log(f"  ERROR submitting exit order: {e}")
+            else:
+                if "id" not in order or order.get("error"):
+                    # Exit rejected. Keep the position so the next tick retries
+                    # instead of tracking a position the broker never closed.
+                    log(f"  exit FAILED: {order}")
+                    save_state(state)
+                    return
+                state.realized_pnl_today += pl_pct * state.entry_price * state.qty
             state.side = None
             state.qty = 0.0
             state.entry_price = 0.0
@@ -272,9 +311,8 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
         return
 
     # ── Look for new entry ──
-    # Skip first 15 min of session
-    market_open = now.replace(hour=8, minute=30, second=0, microsecond=0)
-    if (now - market_open).total_seconds() < strategy.no_entry_first_min * 60:
+    # Skip first 15 min of the session (calendar open, not a fixed clock)
+    if (now - open_dt).total_seconds() < strategy.no_entry_first_min * 60:
         # Skip first 15 min (silent)
         save_state(state)
         return

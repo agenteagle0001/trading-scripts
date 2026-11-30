@@ -38,3 +38,6 @@
 
 # --- Dashboard auto-start on reboot ---
 @reboot cd /home/colton/.openclaw/workspace/dashboard && /usr/bin/python3 -u server.py >> /home/colton/.openclaw/workspace/dashboard/server.log 2>&1 &
+
+# --- Instagram background pool replenish (keeps unused pool >= 60) ---
+30 6 * * * cd /home/colton/.openclaw/workspace/instagram && /usr/bin/python3 background_fetch.py --auto 60 >> /home/colton/.openclaw/workspace/instagram/instagram.log 2>&1
