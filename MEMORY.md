@@ -162,6 +162,13 @@ The scanner changed output format **five times in six weeks**: legacy `MRVS` →
 
 **Rule:** prefer the `.json` sidecar when present — it is machine-readable and carries an explicit `qualifies` flag, so it is the only stable contract; text layout is the fallback. And the bridge now **warns loudly** when a scan file contains a `4/4` token but no qualified name was parsed. A silent `[]` is what turned a 2-hour format change into an 8-day outage.
 
+### Half-day signal bars break the volume filter (2026-11-30) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The volume criterion is `last COMPLETED bar's volume / trailing 20d average`. On a shortened session the numerator is structurally ~40-50% of a full session while the denominator is mostly full days, so **every name fails and the scan reports 0 passes** — which looks like a dead tape but is a calendar artifact.
+
+Confirmed 2026-11-30: the signal bar (Fri 11-27, day after Thanksgiving, 13:00 ET close) produced VOLx of 0.44-0.75x across all 30 names; max VOLx in the file was 0.75. Measured directly against yfinance: SPY 0.64x, AAPL 0.45x, META 0.58x. The scan file carried the explanation; the bridge read it correctly and returned no names.
+
+**Read a 0-pass scan on a half-day signal bar as "no information", not "no setups."** The fix is to scale the half-day volume up to a full-session equivalent before comparing, but the scanner scripts are agent-generated per run, so this needs to land in a shared helper rather than one dated script. Until then: check the signal bar's session length (Alpaca `/v2/calendar`) before reading the volume gate.
+
 ### Volume filter: keep it strict <!-- project: github.com/agenteagle0001/trading-scripts -->
 Backtest of 10 near-miss names (passed 3 of 4 filters, failed volume only) from 10/13 to 11/02: **20% WR, -$76.85**. Low-volume bullish signals are noise. **Keep volume at 1.0-1.2x.** Relaxing it was a net loss (AMAT alone -15.3%). For more signals, add a TREND filter (price above 20d MA), not a volume relaxation.
 
