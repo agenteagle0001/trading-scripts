@@ -15,8 +15,9 @@
 
 - **Telegram session** (Colton via mobile) works on the "simple" traders in `trading/`
 - **Main session** manages the crontab and the "v2" system at `trading/v2/`
-- **The v2 trader has been crashing all day** (10/08) with `SpyIntradayMeanRev is SPY-only` ValueError — 16+ crashes since market open
-- **The simple traders were reverted from the crontab** by the v2 integrity check (baseline re-captured 10/07 at 4:56 PM)
+- **v2 is healthy as of 2026-11-30.** Scanner→bridge→trader chain works end to end: the bridge fix (11/23) delivered its first live trade (DIS 4/4, 39 shares, filled 11/27 08:36 CT).
+- **Session hours now come from the broker's calendar** (`core/session.py`, 11/30) — half days and holidays handled, DST followed, trader fails closed on a closed market.
+- **Watch for format drift in the scanner output** — it has changed 5 times since 10/23 and each change silently blinded the bridge. Prefer the `.json` sidecar; the bridge now warns loudly instead of returning `[]` quietly.
 - **Root cause of the "fix → revert" pattern**: the two sessions didn't know about each other
 
 ---
@@ -81,7 +82,11 @@ Only the v2 system is active. The simple traders' lines are NOT present.
 
 4. **Volume filter too strict** — the 1.0x volume gate after 10:30 CT means most days see 0/30 passers. Has been the case all week. Captain deferred this for a week of data first.
 
-5. **NEW (10/08 ~13:30, main session)**: The intraday runner (`spy_intraday_runner.py`) is running but hitting Alpaca 404 errors on SPY bar fetches. Different bug from the trader crashes — the 5-min runner is alive, just getting empty data. Not blocking the trader fix but worth noting.
+5. **RESOLVED (11/30)**: the intraday runner's empty SPY bar fetches. Alpaca's `limit` returns the OLDEST N bars of the window, not the newest, so the RSI window froze once the day exceeded 100 bars, and holidays/half days broke the session gates entirely. Now: tail of a full-day fetch, calendar-driven session hours.
+
+6. **OPEN — intraday runner cannot short (11/30).** `qty = round(notional/price, 2)` produces a fractional size; Alpaca rejects fractional short sales (422 "fractional orders cannot be sold short"). The short side is 100% inert and the strategy has never once shorted. Paper account, so no real money at risk. Needs the Captain's call: round shorts to whole shares, scale the notional down, or drop shorts.
+
+7. **OPEN — scanner format drift is a standing risk (11/30).** Five format changes since 10/23, two of which cost real trading time (8 days silent on 11/12-11/20). The `.json` sidecar is the stable contract; text layout is the fallback. Any new scanner output format must land in `test_scan_parser.py` the same day, or the bridge goes blind without saying so.
 
 ---
 
@@ -306,3 +311,18 @@ prices — NOT a before/after comparison (the two periods have different populat
 **Rule for future scanner changes:** change the output format and the parser in the
 same commit, and update `test_scan_parser.py`. A format change without a parser
 update fails silently, not loudly.
+
+## 2026-11-30 ~09:05 CT — Main session: session hours from the broker calendar
+
+**What changed**
+- New `trading/v2/core/session.py` + `broker.get_session()`. Session hours now come from the broker's `/v2/calendar` instead of hardcoded clocks.
+- Runner, trader and watchdog all off the fixed `-5` offset (now `ZoneInfo`).
+- Trader refuses to trade a closed market, and fails closed if the calendar is unreachable.
+- Watchdog: real Central time, covers the trader's 08:00-14:30 CT tick window, and deliberately has **no** broker dependency.
+- Bar window now takes the tail of a full-day fetch; realized P&L recorded on exit; failed exit keeps the position.
+- Crontab baseline re-captured (drift was the additive Instagram job from 11/19; all v2 lines byte-identical).
+
+**Why it mattered**
+Thanksgiving exposed it: the trader ticked 14 times on a closed market and put a DIS 4/4 buy into a market that never opened. Alpaca held it overnight and filled it the next morning at a price nothing had validated. The same class of failure as the 11/12-11/20 bridge outage — a system that looks healthy because it never complains.
+
+**Verification**: `test_scan_parser.py`, `test_pending_order_guard.py`, `test_session_hours.py` all pass. Trader and runner both ticked live and behaved correctly in-session.

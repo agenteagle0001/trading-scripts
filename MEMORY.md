@@ -141,6 +141,27 @@ The `rsi_stock` bridge reads the bullish scan file for qualified names. **A scan
 - **Rule:** a parser that "supports N formats" is not a fix. Add the format to `trading/v2/scripts/test_scan_parser.py`, which replays every historical scan file and asserts the parsed set equals the file's own 4/4 column. Run it after any scanner output change.
 - **Also fixed 11/23:** the scanner evaluated MACD/RSI/RS against today's *in-progress* bar while volume used the completed bar, so criteria drifted between hourly runs (DIS went 4/4 → 3/4 in one afternoon). All criteria now use the last COMPLETED daily bar. And the volume projection was multiplying a 2-minute volume sliver by ~195x (reported `25x` for AVGO) — now `n/a` until 45 min into the session. VOLx is the real signal.
 
+### Market session hours come from the broker's calendar (2026-11-30) <!-- project: github.com/agenteagle0001/trading-scripts -->
+Three hardcoded clocks, each breaking on a schedule the code could not know about:
+
+- **`timezone(timedelta(hours=-5))`** in the runner, the trader and the watchdog. A fixed -5 offset. Chicago is -6 in winter, so after DST ends every gate shifted an hour early — the runner evaluated before the open and its EOD flatten fired ~3h after a half-day close. **In summer -5 happened to equal Central time, which is why this hid for months.** Now `core.session.CENTRAL` is `ZoneInfo("America/Chicago")`.
+- **Fixed 08:30 / 15:55 gates** assumed the close was always 4pm ET. Friday after Thanksgiving closes at 1pm ET.
+- **No calendar awareness at all.** Thanksgiving has no session, but the trader ticked 14 times and submitted a DIS 4/4 buy into a market that never opened. Alpaca accepted it, held it until the next morning's open, and filled at a price nothing had validated. The trader's last in-session tick is 14:30 CT, so a Friday half-day left ~2.5h of the session uncovered.
+
+`core/session.py` now fetches the session from the broker's `/v2/calendar` (regular hours in Eastern, converted to Central; half days and holidays handled). The trader **fails closed** — a holiday, an off-hours tick, or an unreachable calendar all mean "do not trade".
+
+The watchdog deliberately does **not** use the broker: a watchdog that needs the broker to decide whether to check the broker is useless exactly when the broker is down. It uses real Central time and mirrors the trader's own cron window (08:00-14:30 CT).
+
+Also fixed 11/30: Alpaca's `limit` returns the **oldest** N bars of the available window, not the newest — so the intraday RSI window stopped advancing once the day exceeded 100 bars. The runner now takes the tail of a full-day fetch. Plus realized P&L is recorded on exit (the 1% daily-loss cap had never measured anything), and a failed exit keeps the position so the next tick retries.
+
+### Format drift is a recurring failure mode, not a one-off <!-- project: github.com/agenteagle0001/trading-scripts -->
+The scanner changed output format **five times in six weeks**: legacy `MRVS` → `YES/NO` → `N/4` (v8) → terse ranked-with-flags → a dated-script variant with a `.json` sidecar. Each time, the bridge parsed nothing and returned `[]` — silently, with the trader logging `tick complete` and buying nothing.
+
+- **11/12:** `N/4` change → 19 files with real 4/4 setups ignored for 8 days (fixed 11/23).
+- **11/26:** dated script's terse layout → bridge would have missed the DIS 4/4 (fixed 11/27, commit `aabc94a`).
+
+**Rule:** prefer the `.json` sidecar when present — it is machine-readable and carries an explicit `qualifies` flag, so it is the only stable contract; text layout is the fallback. And the bridge now **warns loudly** when a scan file contains a `4/4` token but no qualified name was parsed. A silent `[]` is what turned a 2-hour format change into an 8-day outage.
+
 ### Volume filter: keep it strict <!-- project: github.com/agenteagle0001/trading-scripts -->
 Backtest of 10 near-miss names (passed 3 of 4 filters, failed volume only) from 10/13 to 11/02: **20% WR, -$76.85**. Low-volume bullish signals are noise. **Keep volume at 1.0-1.2x.** Relaxing it was a net loss (AMAT alone -15.3%). For more signals, add a TREND filter (price above 20d MA), not a volume relaxation.
 

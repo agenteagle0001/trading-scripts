@@ -108,6 +108,43 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 
 > Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
 
+### 2026-11-30 — market session hours from the broker calendar
+- [x] **New `trading/v2/core/session.py`** — session hours from the broker's
+      `/v2/calendar`: regular hours in Eastern, converted to Central. Half days
+      (1pm ET close) and holidays handled. `CENTRAL` is now `ZoneInfo`, so DST is
+      followed instead of hardcoded.
+- [x] **Runner, trader and watchdog off the fixed -5 offset.** The fixed -5 was
+      Eastern: Chicago is -6 in winter, so after DST ends every gate shifted an
+      hour early. It equalled Central only in summer, which is why it hid.
+- [x] **Trader refuses to trade a closed market** and fails closed if the
+      calendar is unreachable. On Thanksgiving it had ticked 14 times and put a
+      DIS buy into a market that never opened; Alpaca held it until the next
+      morning's open and filled it at an unvalidated price.
+- [x] **Watchdog covers the trader's real tick window** (08:00-14:30 CT) using
+      real Central time. Deliberately broker-independent — a watchdog that needs
+      the broker to check the broker is useless when the broker is down.
+- [x] **Bar window fix:** Alpaca's `limit` returns the OLDEST N bars of the
+      window, not the newest, so the intraday RSI window froze once the day
+      exceeded 100 bars. Now takes the tail of a full-day fetch.
+- [x] **Realized P&L recorded on exit** — the 1% daily-loss cap had never
+      measured anything (every round trip left the counter at 0.0).
+- [x] **Failed exit keeps the position** so the next tick retries instead of
+      tracking a position the broker never closed.
+- [x] **Added `trading/v2/scripts/test_session_hours.py`** — pins normal day,
+      half day, holiday, DST framing, fail-closed on outage, and the watchdog's
+      broker-independence.
+- [x] **Crontab baseline re-captured.** Drift was the additive Instagram job
+      added 11-19; every v2 trading line was byte-identical and nothing was
+      removed. Baseline had been stale since 10/08, so the check was alerting
+      every night against a legitimate change.
+- [ ] **Captain decision:** the intraday runner still cannot short. `qty =
+      round(notional/price, 2)` produces a fractional size and Alpaca rejects
+      fractional short sales (422 "fractional orders cannot be sold short").
+      Options: round shorts to whole shares (1 share ~ $720 vs. the 5%-of-equity
+      target of ~$1,240), scale the notional down, or drop shorts. Paper account,
+      so no real money at risk — but the short side is 100% inert and the
+      strategy has never once shorted.
+
 ### Needs Captain decision
 - [ ] **Re-enable / confirm v2 crontab integrity check** — `crontab_integrity_check.py`
       runs nightly 23:30 and compares against a baseline. It alerts on drift but does NOT
