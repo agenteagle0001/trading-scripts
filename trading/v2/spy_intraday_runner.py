@@ -358,6 +358,17 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
             type="market", time_in_force="day",
         ))
         log(f"  entry order: {order}")
+        if "id" not in order or order.get("error"):
+            # The order was rejected — do NOT record a position the broker
+            # never took. Alpaca refuses fractional short sales (422), and
+            # submit_order returns the error as a dict rather than raising, so
+            # without this check a rejected order wrote side=short/qty=1.69
+            # into the state file. The next tick's reconcile would clear it,
+            # but in between the runner believed it held a position it did
+            # not, and trades_today counted a trade that never happened.
+            log(f"  entry FAILED: {order}")
+            save_state(state)
+            return
         state.side = entry_side
         state.qty = qty
         state.entry_price = current_price
