@@ -103,6 +103,10 @@ class RSIStockStrategy(Strategy):
                 symbol=sym, qty=qty, side="buy", type="market",
                 strategy=self.name,
                 tags={"score": score, "sector": sec},
+                # True dollar value. The risk layer budgets in dollars and
+                # measures open positions in dollars, so it has to measure
+                # this proposal in dollars too.
+                notional=qty * price,
             ))
             sector_counts[sec] = sector_counts.get(sec, 0) + 1
             if len(proposals) >= 2:

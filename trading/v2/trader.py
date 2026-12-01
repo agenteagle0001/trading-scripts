@@ -21,6 +21,55 @@ from core.universe import filter_by_strategy, load_universe, sector_for
 from strategies.base import Strategy
 
 
+def _proposed_notional(prop) -> float:
+    """Dollar value of a proposal, for the risk layer's dollar budgets.
+
+    The risk layer measures open positions with Position.exposure(), which is
+    real market value, and compares against budgets in dollars. A proposal
+    measured in any other unit is compared against that budget in the wrong
+    unit.
+
+    Strategies set `notional` when they know the price. The fallback is the
+    old `qty * 100` figure, kept byte-identical for the options strategy:
+    that path has never traded, and a spread's true dollar risk is its
+    width, not its premium — a separate, unverified model. See TODO.md.
+    """
+    if prop.notional is not None:
+        return prop.notional
+    return prop.qty * 100
+
+
+class _TickExposure:
+    """Exposure already accepted during the current tick.
+
+    The registry is only re-synced from the broker between ticks, so a
+    proposal is risk-checked against a stale view of the book. Two
+    proposals in one tick each pass a check that neither would pass
+    alone, and the basket ends up over budget.
+
+    2026-12-01: at the 09:30 tick TSLA ($5,025) and NFLX ($4,970) were
+    each checked against the same stale exposure of $14,663, both passed a
+    $20,456 budget, and the true running exposure finished at $24,658 —
+    $4,203 over.
+    """
+
+    def __init__(self):
+        self.total = 0.0
+        self.by_strategy: dict = {}
+        self.by_sector: dict = {}
+
+    def add(self, strategy: str, sector: str, notional: float) -> None:
+        self.total += notional
+        self.by_strategy[strategy] = self.by_strategy.get(strategy, 0.0) + notional
+        self.by_sector[sector] = self.by_sector.get(sector, 0.0) + notional
+
+    def strategy(self, name: str) -> float:
+        return self.by_strategy.get(name, 0.0)
+
+    def sector(self, name: str) -> float:
+        return self.by_sector.get(name, 0.0)
+
+
 def _session_allows_trading(broker, now) -> bool:
     """True only while the regular session is open.
 
@@ -196,6 +245,8 @@ def main():
     if open_symbols:
         print(f"[trader] open orders pending: {sorted(open_symbols)}")
 
+    tick_exposure = _TickExposure()
+
     for strat in strategies:
         proposals = _filter_pending(strat.evaluate(registry), open_symbols)
         for prop in proposals:
@@ -206,15 +257,17 @@ def main():
                     print(f"[trader] DENY entry {prop.symbol} ({strat.name}): illiquid ({liq.reason})")
                     continue
             registry.tag(prop.symbol, strat.name, prop.tags)
-            strat_exposure = sum(p.exposure() for p in registry.by_strategy(strat.name))
+            strat_exposure = (sum(p.exposure() for p in registry.by_strategy(strat.name))
+                              + tick_exposure.strategy(strat.name))
             sector = prop.tags.get("sector", "") or sector_for(universe, prop.symbol)
-            sector_exposure = sum(p.exposure() for p in registry.positions.values() if p.tags.get("sector") == sector)
+            sector_exposure = (sum(p.exposure() for p in registry.positions.values() if p.tags.get("sector") == sector)
+                               + tick_exposure.sector(sector))
 
             check = risk.check_trade(
-                current_exposure=registry.total_exposure(),
+                current_exposure=registry.total_exposure() + tick_exposure.total,
                 current_position_count=registry.count(),
                 strategy=strat.name,
-                proposed_exposure=prop.qty * 100,
+                proposed_exposure=_proposed_notional(prop),
                 strategy_exposure=strat_exposure,
                 sector=sector,
                 sector_exposure=sector_exposure,
@@ -229,6 +282,11 @@ def main():
                 # Mark as pending so a second strategy in this same tick
                 # cannot also buy the same symbol.
                 open_symbols.add(prop.symbol)
+                # Record the exposure this order just committed, so the NEXT
+                # proposal in this tick is checked against a book that
+                # includes it. The registry is only re-synced from the
+                # broker between ticks.
+                tick_exposure.add(strat.name, sector, _proposed_notional(prop))
                 journal.record_open({**prop.__dict__, "order_id": result.get("id")})
 
     print(f"[trader] tick complete\n")

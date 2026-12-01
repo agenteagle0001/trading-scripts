@@ -18,6 +18,12 @@ class TradeProposal:
     limit_price: Optional[float] = None
     strategy: str = ""
     tags: dict = field(default_factory=dict)
+    # Dollar value of this proposal, when the strategy knows it. The risk
+    # layer measures existing positions in real dollars (Position.exposure()
+    # is market_value), so a proposal measured in anything else is compared
+    # against the budget in the wrong unit. Set this to qty * price.
+    # None means "unknown" and the caller falls back to its own estimate.
+    notional: Optional[float] = None
 
     def to_order(self):
         from core.broker import Order
