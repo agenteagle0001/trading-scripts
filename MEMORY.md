@@ -162,12 +162,36 @@ The scanner changed output format **five times in six weeks**: legacy `MRVS` →
 
 **Rule:** prefer the `.json` sidecar when present — it is machine-readable and carries an explicit `qualifies` flag, so it is the only stable contract; text layout is the fallback. And the bridge now **warns loudly** when a scan file contains a `4/4` token but no qualified name was parsed. A silent `[]` is what turned a 2-hour format change into an 8-day outage.
 
+### The risk layer was measuring proposals in fake dollars (2026-12-01) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The risk layer budgets in dollars. Open positions are measured with `Position.exposure()` — real market value. Proposals were measured with `prop.qty * 100`, a hardcoded $100/share proxy that is only roughly right for a $100 stock: GOOGL booked $1,600 against a true $4,737, TSLA $1,200 against $5,000, BAC $10,100 against $4,975.
+
+Compounding it, the registry is only re-synced from the broker **between** ticks, so two proposals in one tick are each checked against the same stale exposure and both can pass.
+
+Both fired on 2026-12-01, the first day with multiple simultaneous setups. At the 09:30 tick TSLA ($5,025) and NFLX ($4,970) each passed a $20,456 budget against a stale $14,663, and true running exposure finished at $24,658 — **$4,203 over**. The account ended 5 positions deep with a basket the risk layer had never approved.
+
+**Rule:** a risk check must measure every input in the same unit as the budget it is compared against. When a proxy like `qty * 100` is used, ask what it is a proxy *for* and whether the strategy actually produces that magnitude. `rsi_stock` sizes at a fixed $5,000 notional, so any per-share proxy is wrong by construction.
+
+### The budget cap shrinks as the strategy buys (2026-12-01) <!-- project: github.com/agenteagle0001/trading-scripts -->
+`per_strategy_budget_pct` is 25% of **buying_power**, and buying_power falls as positions are opened — $93.6k at 08:30 CT, $66.3k by 14:30 CT as five positions went on. So the budget shrank from $23,404 to $16,586 while true exposure grew to $24,850: the portfolio ended the day **over its own budget**, and new entries are now denied.
+
+Budgeting on equity rather than buying power would make the cap stable. Whether `position_size_dollars` should also scale with buying power is a sizing decision, not a bug fix. Open in TODO.md.
+
+### Rejected orders must not become positions (2026-12-01) <!-- project: github.com/agenteagle0001/trading-scripts -->
+`Broker.submit_order` returns a rejection as a dict rather than raising. The intraday runner therefore wrote `side=short / qty=1.69` into its state file for orders Alpaca never took (422: fractional shorts are refused). Reconcile cleared it on the next tick, but in between the runner believed it held a position it did not, and `trades_today` counted 3 trades that never happened. **Always check the result of `submit_order` before mutating state.**
+
 ### Half-day signal bars break the volume filter (2026-11-30) <!-- project: github.com/agenteagle0001/trading-scripts -->
 The volume criterion is `last COMPLETED bar's volume / trailing 20d average`. On a shortened session the numerator is structurally ~40-50% of a full session while the denominator is mostly full days, so **every name fails and the scan reports 0 passes** — which looks like a dead tape but is a calendar artifact.
 
 Confirmed 2026-11-30: the signal bar (Fri 11-27, day after Thanksgiving, 13:00 ET close) produced VOLx of 0.44-0.75x across all 30 names; max VOLx in the file was 0.75. Measured directly against yfinance: SPY 0.64x, AAPL 0.45x, META 0.58x. The scan file carried the explanation; the bridge read it correctly and returned no names.
 
 **Read a 0-pass scan on a half-day signal bar as "no information", not "no setups."** The fix is to scale the half-day volume up to a full-session equivalent before comparing, but the scanner scripts are agent-generated per run, so this needs to land in a shared helper rather than one dated script. Until then: check the signal bar's session length (Alpaca `/v2/calendar`) before reading the volume gate.
+
+### After-close scans must use TODAY's settled daily bar (2026-11-30) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The "use the last COMPLETED bar" rule is not the same as "always use yesterday's bar." On an after-close run (>= ~20 min past 16:00 ET), **today's daily bar IS the completed bar** and must be the signal bar. Scanner v9 hard-excluded today's bar as "in progress" regardless of session state, so a 15:48 CT run still scored on Fri 11-27 — a half-day bar — and reported 0 passes for all 30 names. Re-running with the settled 11-30 bar (full session) produced 5 genuine 4/4 names: GOOGL, QCOM, TSLA, NFLX, BAC.
+
+**Yahoo's intraday volume feed for the live session is unreliable — do not trust it.** Measured 2026-11-30 across 31 tickers: session-volume/daily-bar-volume ratios ranged **0.33 to 3.51** (median 0.76, only 5 tickers above 1.30, 20 below 0.95). NVDA read 3.51x, DIS 0.52x. The CLOSE was fine (daily close vs last 1-minute print matched within $0.05 for most names; AAPL's +$1.61 was a real closing-auction move) — it is specifically the intraday volume that is corrupt. So: **use settled daily-bar volume only, and drop intraday volume projections entirely.** The v9 PROJx column was built on that corrupt feed.
+
+Scanner `hourly_bullish_scan_v10.py` implements both fixes (settled-bar detection + no intraday projection). Check the `Session state:` line in the scan header before reading the volume gate.
 
 ### Volume filter: keep it strict <!-- project: github.com/agenteagle0001/trading-scripts -->
 Backtest of 10 near-miss names (passed 3 of 4 filters, failed volume only) from 10/13 to 11/02: **20% WR, -$76.85**. Low-volume bullish signals are noise. **Keep volume at 1.0-1.2x.** Relaxing it was a net loss (AMAT alone -15.3%). For more signals, add a TREND filter (price above 20d MA), not a volume relaxation.

@@ -108,6 +108,48 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 
 > Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
 
+### 2026-12-01 — the risk layer was measuring proposals in fake dollars
+- [x] **Proposals now carry a true notional** (`TradeProposal.notional`, set by
+      rsi_stock to qty * price). The risk layer budgets in dollars and measures
+      open positions with `Position.exposure()` (real market value), but
+      proposals were measured with `prop.qty * 100` — a hardcoded $100/share
+      proxy. GOOGL booked $1,600 against a true $4,737; TSLA booked $1,200
+      against $5,000; BAC booked $10,100 against $4,975.
+- [x] **Same-tick fills now count against the next proposal.** The registry is
+      only re-synced from the broker BETWEEN ticks, so two proposals in one
+      tick were each checked against the same stale exposure and both could
+      pass. Both bugs fired on 12/01, the first day with multiple simultaneous
+      setups: at the 09:30 tick TSLA ($5,025) and NFLX ($4,970) each passed a
+      $20,456 budget against a stale $14,663, and true running exposure
+      finished at $24,658 — **$4,203 over**. The account ended the day 5
+      positions deep with a basket the risk layer had never approved.
+- [x] **Rejected entry orders no longer become positions** (intraday runner).
+      `submit_order` returns a rejection as a dict rather than raising, so the
+      runner wrote side=short/qty=1.69 for orders Alpaca never took (422:
+      fractional shorts). Reconcile cleared it next tick, but in between the
+      runner believed it held a position it did not and `trades_today` counted
+      3 trades that never happened on 12/01.
+- [x] **Added `test_risk_exposure.py` and `test_intraday_entry_guard.py`** —
+      the first drives the real risk layer through a faithful replay of 12/01's
+      09:30 tick (NFLX is now denied); the second drives the real `run_tick`
+      with a fake broker.
+- [ ] **Captain decision — the budget cap shrinks as the strategy buys.**
+      `per_strategy_budget_pct` is 25% of **buying_power**, and buying_power
+      falls as positions are opened ($93.6k at 08:30 → $66.3k at 14:30 as the
+      five positions went on). So the budget shrank from $23,404 to $16,586
+      while true exposure grew to $24,850 — the portfolio is now **over its own
+      budget** and new entries are denied. Options: budget on equity instead of
+      buying_power, or scale `position_size_dollars` with buying power. This is
+      the old 11/03 sizing-vs-budget TODO, now sharper because the exposure
+      figures are finally real.
+- [ ] **Captain decision — the intraday runner still cannot short.** `qty =
+      round(notional/price, 2)` produces a fractional size and Alpaca rejects
+      fractional short sales (422). On 12/01 it tried three times at RSI ~78
+      (overbought 75) — genuine short signals the strategy cannot express. The
+      rejected-order guard now stops it corrupting state, but the signals are
+      still lost. Options: round shorts to whole shares (1 share ~ $740 vs. the
+      5%-of-equity target of ~$1,240), scale the notional down, or drop shorts.
+
 ### 2026-11-30 — market session hours from the broker calendar
 - [x] **New `trading/v2/core/session.py`** — session hours from the broker's
       `/v2/calendar`: regular hours in Eastern, converted to Central. Half days
@@ -168,10 +210,11 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 - [x] **Bug #6 — orphan SPY position with NO active exit** (fixed 2026-11-04): intraday runner
       had no broker reconciliation, so state/broker drift left 3.01 shares unmanaged.
       Fix: `reconcile_state_with_broker()` at top of every run_tick(). Verified closed.
-- [ ] **rsi_stock sizing vs budget mismatch** (found 2026-11-03): `position_size_dollars: 5000`
-      fixed × 4 positions ≈ $20k, but the 25% budget cap scales with buying power (~$18k).
-      The strategy fills to its cap and the 5th slot is always denied (WFC today). Risk layer
-      is working correctly — decide whether position size should scale with BP instead.
+- [ ] **rsi_stock sizing vs budget mismatch** (found 2026-11-03) — SUPERSEDED by the
+      2026-12-01 entry above. The original note assumed "risk layer is working correctly";
+      it was not, and the exposure figures were wrong. The remaining question is
+      unchanged in kind but sharper: budget on buying_power (which shrinks as you buy)
+      vs. equity, and whether `position_size_dollars` should scale with buying power.
 - [ ] `trading/watchdog.py` (telegram session) is orphaned — crontab now points at
       `trading/v2/scripts/watchdog.py` instead. Decide: delete mine, or keep as fallback.
 - [ ] Kalshi October was −$8.31 (first losing month since June). Watch whether the
