@@ -108,7 +108,43 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 
 > Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
 
-### 2026-12-01 — the risk layer was measuring proposals in fake dollars
+### 2026-12-02 — the canonical scanner was untracked; volume drought was real <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+- [x] **Tracked `agents/stock-scanner/hourly_bullish_scan_v10.py`.** The live
+      scanner existed only as an untracked file — one `git clean` from gone, and
+      nothing in the repo recorded which version was canonical. Today's incident
+      proved the gap matters: a fresh `v11` was written from scratch to "fix" a
+      volume drought and reported **0.14-0.57x for all 30 names**. The drought was
+      an artifact — the fork compared the PARTIAL current session's volume against
+      a full-day 20d average. v10 already trims the partial bar. The fork was
+      deleted, but nothing prevented the next one. Now tracked and reviewable.
+- [x] **Verified today's zero-pass is REAL, not another artifact.** 2026-12-01 was
+      a **full** session (Alpaca calendar: 09:30-16:00 ET). Its volume was
+      genuinely low (SPY 42.0M vs a 64.2M November mean) — structurally lighter
+      December tape, not a stale bar. The scanner's VOLx arithmetic was
+      reproduced from raw yfinance for 7 names: exact matches (DIS 1.37x, GOOGL
+      1.05x, META 0.88x, AVGO 0.81x, QCOM 0.66x, PYPL 0.83x, TSLA 0.97x).
+- [x] **Tested the obvious alternative and rejected it.** The 20d baseline is a
+      MEAN and its window contains a 151M outlier (2026-11-20), so a MEDIAN
+      baseline looked like the fix. It is not: **no name flips to a full pass
+      under a median baseline** (GOOGL 1.05x -> 1.16x, still short of 1.2x).
+      Volume is genuinely absent, so the filter is doing its job.
+- [ ] **Captain decision — the strategy is now frozen by two independent caps.**
+      `rsi_stock` holds 5 positions and `max_positions` is 5, so `evaluate()`
+      returns `[]` before any risk check runs; and the portfolio is **$8,218 over
+      its 25% strategy budget** ($24,639 exposure vs $16,421). Either cap alone
+      would block every new entry, so today even a 4/4 setup could not have been
+      bought. This is the budget-shrinkage issue from 12-01, now compounded by the
+      position cap. Until one is changed, the scanner can clear a name and the
+      trader still will not act.
+- [ ] **Watch — a calendar timeout skips a whole tick.** 2026-12-02 10:40 CT: one
+      read timeout on `/v2/calendar` made the runner skip the tick (fail-closed,
+      recovered on the next). The runner was flat, so nothing was unmanaged. But the
+      trader and runner make **~90 calendar calls a day**, and a timeout while a
+      position is open means that tick's **exit logic never runs**. Worth a cached
+      session (fetch once per day, reuse) rather than a live call per tick.
+
+### 2026-12-01 — the risk layer was measuring proposals in fake dollars <!-- project: github.com/agenteagle0001/trading-scripts -->
 - [x] **Proposals now carry a true notional** (`TradeProposal.notional`, set by
       rsi_stock to qty * price). The risk layer budgets in dollars and measures
       open positions with `Position.exposure()` (real market value), but

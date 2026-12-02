@@ -154,6 +154,16 @@ The watchdog deliberately does **not** use the broker: a watchdog that needs the
 
 Also fixed 11/30: Alpaca's `limit` returns the **oldest** N bars of the available window, not the newest — so the intraday RSI window stopped advancing once the day exceeded 100 bars. The runner now takes the tail of a full-day fetch. Plus realized P&L is recorded on exit (the 1% daily-loss cap had never measured anything), and a failed exit keeps the position so the next tick retries.
 
+### Partial daily bars break volume gates — and the canonical scanner must be tracked (2026-12-02) <!-- project: github.com/agenteagle0001/trading-scripts -->
+A fresh scanner written from scratch to "fix" a volume drought reported **0.14-0.57x for all 30 names**. The drought was an artifact: yfinance's last daily row during market hours is a PARTIAL bar, so comparing intraday-so-far volume against a full-day 20d average makes every ratio look tiny and silently fails the "volume > 1.2x" gate. `hourly_bullish_scan_v10.py` already trims the partial bar via `session_is_closed()`.
+
+The worse part was structural: **v10 was untracked in git.** The live signal path existed only as a working-tree file — one `git clean` from gone, and nothing in the repo recorded which version was canonical. Now tracked (commit `d903274`).
+
+**Rules:**
+- **Never fork the canonical scanner.** `hourly_bullish_scan_v10.py` is the single scanner for this cron job. Cosmetic changes go in v10.
+- **Before diagnosing a market-wide anomaly, check the data path first.** A gate that fails for *every* name is almost always a bug, not a regime. Verify the bar is complete and the baseline is sane before believing a "volume drought."
+- The volume baseline is a 20d **MEAN** and its window contains a 151M outlier (2026-11-20), so a median looked like the fix — but **no name flips to a full pass under a median baseline** (GOOGL 1.05x -> 1.16x, still short of 1.2x). Verified before touching a filter that gates real money.
+
 ### Format drift is a recurring failure mode, not a one-off <!-- project: github.com/agenteagle0001/trading-scripts -->
 The scanner changed output format **five times in six weeks**: legacy `MRVS` → `YES/NO` → `N/4` (v8) → terse ranked-with-flags → a dated-script variant with a `.json` sidecar. Each time, the bridge parsed nothing and returned `[]` — silently, with the trader logging `tick complete` and buying nothing.
 
