@@ -108,6 +108,38 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 
 > Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
 
+### 2026-12-02 — session calendar is cached; the EOD exit can now retry <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+- [x] **The session calendar is fetched once per day and cached.** The stack made
+      ~90 calendar calls a day, so a transient timeout could skip a tick — and a
+      skipped tick means that tick's exit logic never runs. A read timeout at
+      10:40 CT did exactly that today (the runner was flat, so nothing was
+      unmanaged). The cache is shared by the runner and the trader and written
+      atomically; an unreachable calendar with no cache still raises, so callers
+      keep failing closed.
+- [x] **The EOD exit window went from 5 minutes to 15.** With 5 minutes the exit
+      fired on exactly one tick (14:55 CT) and the next tick is off-hours, so a
+      failed submission rode the position overnight with no retry. Now three
+      ticks (14:45/14:50/14:55) to flatten before the close.
+- [x] **Fixed a test of mine that had silently stopped testing.**
+      `test_intraday_entry_guard` pinned `state.date="2026-12-01"` — the day I
+      wrote it. The runner rolls state on a date change, which zeroes
+      `current_equity`, so the entry path bailed early and every assertion failed
+      for the wrong reason. It passed on 12-01 and broke on 12-02. That test
+      guards the rejected-order fix, so a green-but-not-testing test was worse
+      than no test. The other four suites are date-independent (verified).
+- [ ] **Captain decision — the volume drought has an end date; do not relax the
+      filter.** The 20d baseline still contains heavy mid-November days, so
+      December's lighter tape (SPY 42.0M vs a 64.2M baseline) reads as a
+      drought. As December sessions roll in, the baseline falls: at SPY's current
+      pace the 1.2x threshold drops from ~76.5M to ~68.4M after ~10 December
+      sessions. **No name flips to a full pass under a median baseline either**
+      (GOOGL 1.05x -> 1.16x, still short of 1.2x), so the mean is not the
+      problem and the filter is doing its job. Recommendation: wait for the
+      baseline to normalise rather than lower the 1.2x threshold — the existing
+      backtest (10 near-miss names, 20% WR, -$76.85) says relaxing it loses
+      money.
+
 ### 2026-12-02 — the canonical scanner was untracked; volume drought was real <!-- project: github.com/agenteagle0001/trading-scripts -->
 
 - [x] **Tracked `agents/stock-scanner/hourly_bullish_scan_v10.py`.** The live

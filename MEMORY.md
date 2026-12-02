@@ -154,6 +154,16 @@ The watchdog deliberately does **not** use the broker: a watchdog that needs the
 
 Also fixed 11/30: Alpaca's `limit` returns the **oldest** N bars of the available window, not the newest — so the intraday RSI window stopped advancing once the day exceeded 100 bars. The runner now takes the tail of a full-day fetch. Plus realized P&L is recorded on exit (the 1% daily-loss cap had never measured anything), and a failed exit keeps the position so the next tick retries.
 
+### A skipped tick is a skipped exit (2026-12-02) <!-- project: github.com/agenteagle0001/trading-scripts -->
+A transient read timeout on the calendar at 10:40 CT skipped a whole tick. The stack makes **~90 calendar calls a day** (runner every 5 min, trader every 30), so that is ~90 chances to skip a tick — and **a skipped tick means that tick's exit logic never runs**. The runner was flat, so nothing was unmanaged, but a position open at that moment would have kept a stale stop.
+
+Two fixes, both in `core/session.py`:
+
+- **The session for a date never changes, so it is fetched once and cached.** The runner and the trader share a cache file, written atomically (temp file + rename) so a concurrent reader never sees a partial file. A cache miss still fetches; an unreachable calendar with **no** cache still raises, so callers keep failing closed.
+- **The EOD exit had no retry.** With a 5-minute buffer the exit fired on exactly one tick (14:55 CT on a normal close) and the next tick is already off-hours — so a failed submission rode the position **overnight**. The buffer is now 15 minutes: three ticks (14:45/14:50/14:55) to flatten before the close.
+
+**Rule:** a network dependency on the critical path of an exit is a missing retry. Ask "if this call times out at the worst possible moment, what is the state?" — for a 5-minute window the answer was "position rides overnight."
+
 ### Partial daily bars break volume gates — and the canonical scanner must be tracked (2026-12-02) <!-- project: github.com/agenteagle0001/trading-scripts -->
 A fresh scanner written from scratch to "fix" a volume drought reported **0.14-0.57x for all 30 names**. The drought was an artifact: yfinance's last daily row during market hours is a PARTIAL bar, so comparing intraday-so-far volume against a full-day 20d average makes every ratio look tiny and silently fails the "volume > 1.2x" gate. `hourly_bullish_scan_v10.py` already trims the partial bar via `session_is_closed()`.
 
