@@ -26,7 +26,9 @@ Exit code 0 = pass, 1 = fail.
 """
 import os
 import sys
+import tempfile
 from datetime import datetime, time, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,6 +37,12 @@ sys.path.insert(0, V2_DIR)
 
 from core import session as S
 from core.session import CENTRAL, EASTERN, eod_exit_time, in_session, session_window
+
+# The session cache lives in /tmp so the runner and trader share it. Point it
+# at a temp file for this run, otherwise a cache left by a previous test (or a
+# live trading day) decides the answers and the test stops being hermetic.
+_TMP = tempfile.mkdtemp(prefix="session_test_")
+S.CACHE_FILE = Path(_TMP) / "session_cache.json"
 
 failures = []
 
@@ -71,8 +79,11 @@ check("open is 08:30 CT (09:30 ET)", open_dt.strftime("%H:%M") == "08:30", f"got
 check("close is 15:00 CT (16:00 ET)", close_dt.strftime("%H:%M") == "15:00", f"got {close_dt}")
 check("09:30 CT is in session", in_session(datetime(2026, 11, 24, 9, 30, tzinfo=CENTRAL), open_dt, close_dt))
 check("08:00 CT is NOT in session", not in_session(datetime(2026, 11, 24, 8, 0, tzinfo=CENTRAL), open_dt, close_dt))
-check("EOD exit is 5 min before close", eod_exit_time(close_dt).strftime("%H:%M") == "14:55",
+check("EOD exit is 15 min before close", eod_exit_time(close_dt).strftime("%H:%M") == "14:45",
       f"got {eod_exit_time(close_dt)}")
+check("the EOD window spans 3 cron ticks (14:45/14:50/14:55)",
+      (eod_exit_time(close_dt).strftime("%H:%M"), close_dt.strftime("%H:%M")) == ("14:45", "15:00"),
+      "a single-slot window leaves no retry if the exit order fails")
 
 print("\n== 2. half day (day after Thanksgiving): early close ==")
 b = FakeBroker({"open": "09:30", "close": "13:00"})
@@ -82,7 +93,7 @@ check("open is 08:30 CT", open_dt.strftime("%H:%M") == "08:30", f"got {open_dt}"
 check("close is 12:00 CT (13:00 ET)", close_dt.strftime("%H:%M") == "12:00", f"got {close_dt}")
 check("11:30 CT is still in session", in_session(datetime(2026, 11, 27, 11, 30, tzinfo=CENTRAL), open_dt, close_dt))
 check("12:30 CT is NOT in session", not in_session(datetime(2026, 11, 27, 12, 30, tzinfo=CENTRAL), open_dt, close_dt))
-check("EOD exit is 11:55 CT", eod_exit_time(close_dt).strftime("%H:%M") == "11:55",
+check("EOD exit is 11:45 CT", eod_exit_time(close_dt).strftime("%H:%M") == "11:45",
       f"got {eod_exit_time(close_dt)}")
 
 print("\n== 3. holiday: no calendar row -> None -> do not trade ==")
@@ -103,9 +114,11 @@ summer = datetime(2026, 7, 15, 12, 0, tzinfo=ZoneInfo("America/Chicago"))
 check("summer noon is 12:00 in both frames (bug was invisible in summer)", summer.hour == 12)
 
 print("\n== 5. fail closed when the calendar cannot be reached ==")
+# Use a date that no earlier section cached, otherwise the cache answers
+# first and the broken broker is never called.
 b = FakeBroker(None, raises=True)
 try:
-    win = session_window(b, datetime(2026, 11, 24, 10, 0, tzinfo=CENTRAL))
+    win = session_window(b, datetime(2026, 11, 25, 10, 0, tzinfo=CENTRAL))
     check("transport error surfaces to the caller", False, "expected an exception")
 except RuntimeError:
     check("transport error surfaces to the caller", True)
@@ -139,6 +152,64 @@ check("trader no longer hardcodes a -5 offset", "timedelta(hours=-5)" not in tra
 check("trader gates trading on the session", "_session_allows_trading(" in trader_src)
 check("trader skips the tick when the session is closed/holiday",
       "outside regular session" in trader_src)
+
+print("\n== 9. the session cache is used, and the calendar is not refetched ==")
+
+
+class CountingBroker:
+    """Counts calendar fetches so the cache can be proven to work."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = 0
+
+    def get_session(self, date_str):
+        self.calls += 1
+        return self.rows
+
+
+cache_date = "2026-12-08"
+cb = CountingBroker({"open": "09:30", "close": "16:00"})
+when = datetime(2026, 12, 8, 10, 0, tzinfo=CENTRAL)
+w1 = session_window(cb, when)
+check("first call fetches the calendar", cb.calls == 1, f"calls={cb.calls}")
+check("first call returns a usable window", w1 is not None and w1[0].strftime("%H:%M") == "08:30")
+w2 = session_window(cb, when)
+check("second call does NOT refetch", cb.calls == 1, f"calls={cb.calls}")
+check("cached call returns the same window",
+      w2 is not None and w2[0] == w1[0] and w2[1] == w1[1])
+check("the cache file was written", S.CACHE_FILE.exists())
+
+print("\n== 10. a cached holiday stays closed, and a cached close is authoritative ==")
+hb = CountingBroker(None)
+holiday = datetime(2026, 12, 9, 10, 0, tzinfo=CENTRAL)
+check("a holiday returns None", session_window(hb, holiday) is None)
+check("the holiday was fetched once", hb.calls == 1, f"calls={hb.calls}")
+hb2 = CountingBroker(None)
+check("a cached holiday returns None without refetching",
+      session_window(hb2, holiday) is None)
+check("no refetch for the cached holiday", hb2.calls == 0, f"calls={hb2.calls}")
+
+print("\n== 11. an unreachable calendar with no cache fails closed ==")
+
+
+class BrokenBroker:
+    def get_session(self, date_str):
+        raise RuntimeError("simulated transport error")
+
+
+try:
+    session_window(BrokenBroker(), datetime(2026, 12, 10, 10, 0, tzinfo=CENTRAL))
+    check("an unreachable calendar raises (caller must fail closed)", False,
+          "expected an exception")
+except RuntimeError:
+    check("an unreachable calendar raises (caller must fail closed)", True)
+
+print("\n== 12. the EOD window leaves room to retry ==")
+check("EOD_BUFFER_MINUTES is 15, not 5", S.EOD_BUFFER_MINUTES == 15,
+      f"got {S.EOD_BUFFER_MINUTES}")
+check("a 5-minute window left exactly one tick and no retry",
+      5 < S.EOD_BUFFER_MINUTES, "the exit order needs more than one chance")
 
 print()
 if failures:
