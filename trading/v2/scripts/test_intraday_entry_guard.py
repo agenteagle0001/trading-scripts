@@ -40,6 +40,12 @@ _spec.loader.exec_module(runner)
 
 from strategies.spy_intraday_meanrev import IntradayState, SpyIntradayMeanRev
 
+# The runner's state carries the trading date. run_tick() rolls the state to a
+# fresh one whenever state.date != today, which zeroes current_equity and makes
+# the entry path bail before the guard under test is reached. Pin the date to
+# TODAY so this test exercises the entry path on any day it runs.
+TODAY = datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
+
 failures = []
 
 
@@ -63,6 +69,9 @@ class RejectingBroker:
     def get_positions(self):
         return []
 
+    def get_account(self):
+        return {"equity": 25000.0}
+
 
 class AcceptingBroker:
     def __init__(self):
@@ -74,6 +83,9 @@ class AcceptingBroker:
 
     def get_positions(self):
         return []
+
+    def get_account(self):
+        return {"equity": 25000.0}
 
 
 def run_entry(broker, state):
@@ -115,7 +127,7 @@ def run_entry(broker, state):
 
 
 print("== 1. a rejected order leaves the position untouched ==")
-state = IntradayState(date="2026-12-01", current_equity=25000.0, trades_today=2)
+state = IntradayState(date=TODAY, current_equity=25000.0, trades_today=2)
 before = state.to_dict()
 final = run_entry(RejectingBroker({
     "error": True, "status": 422, "code": 42210000,
@@ -133,7 +145,7 @@ check("the pre-existing trade count is preserved", final.trades_today == 2,
       f"got {final.trades_today}")
 
 print("\n== 2. an accepted order DOES record the position ==")
-state = IntradayState(date="2026-12-01", current_equity=25000.0, trades_today=0)
+state = IntradayState(date=TODAY, current_equity=25000.0, trades_today=0)
 broker = AcceptingBroker()
 final = run_entry(broker, state)
 check("the order was actually submitted", len(broker.submitted) == 1,
