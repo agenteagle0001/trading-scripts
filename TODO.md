@@ -108,6 +108,44 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 
 > Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
 
+### 2026-12-03 — the first 4/4 setup since the bridge fix, and TWO blocks stopped it <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+- [x] **PYPL cleared all four criteria** (vol 1.46x, RSI 55.2, RS +3.39%, MACD above
+      signal with rising hist) — the first full pass since the bridge fix on 11/23.
+      Verified against the file and reproduced independently through the scanner's own
+      code path (1.4604x -> 1.46x, MATCH).
+- [x] **The trader did not buy it, for two separate reasons — only one of which
+      was visible.**
+      - *09:00 tick (silent):* the strategy held 5 positions because an NFLX exit had
+        been submitted but not yet filled, so `evaluate()` returned `[]` at
+        `max_positions=5`. PYPL was never proposed and nothing in the log said why.
+      - *09:30 tick (logged):* with NFLX filled, PYPL was proposed and the risk layer
+        denied it — `Strategy rsi_stock budget $24628 > $17709`.
+      Both blocks are real constraints; only one was observable. Now the cap is stated
+      out loud ("at position cap (5/5) — no entries this tick") so a constraint can
+      never again be mistaken for a broken signal path.
+- [x] **The 25% strategy budget and `max_positions: 5` contradict each other.**
+      The strategy wants 5 x $5,000 = $25,000, but the budget is 25% of buying_power
+      = $17,709 — about 3.5 positions. And buying_power FALLS as positions are
+      opened (12-01: -$11,825 for a ~$9.6k buy; -$15,899 for ~$10.0k), so the cap is a
+      ratchet: the strategy shrinks its own allowance with every purchase.
+- [ ] **Captain decision — budget base and size (REVISED, my 12-01 advice was
+      wrong).** I previously suggested budgeting on equity instead of buying_power.
+      For THIS account that is much TIGHTER, not looser: buying_power is 2.85x
+      equity ($70,836 vs $24,847), so 25% of equity is only $6,212 — about one
+      position. Do not apply that advice. The real options:
+      (a) budget on buying_power but freeze the base at the day's start, so the cap
+          cannot shrink as the strategy buys;
+      (b) raise `position_size_dollars` is the wrong direction — the cap binds
+          first;
+      (c) reduce `max_positions` to match the budget the cap actually allows (3-4),
+          so the two config values stop contradicting each other.
+      Recommendation: (a) — it preserves the current intent (a concentration cap)
+          without the ratchet, and keeps 5 positions reachable.
+- [ ] **The intraday runner still cannot short.** Four 422s today at RSI 75.5-81.1
+      — genuine overbought signals, all rejected as fractional short sales. The
+      rejected-order guard means nothing is corrupted, but the signals are still lost.
+
 ### 2026-12-02 — session calendar is cached; the EOD exit can now retry <!-- project: github.com/agenteagle0001/trading-scripts -->
 
 - [x] **The session calendar is fetched once per day and cached.** The stack made
