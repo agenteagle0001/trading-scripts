@@ -264,8 +264,15 @@ def main():
     lines.append("      only settled daily-bar volume is used. No web/HTML content was consulted.")
 
     text = "\n".join(lines)
-    with open(out_path, "w") as f:
+    # Write atomically. The bridge reads the newest scan file, and a reader
+    # that opens the file between the truncate and the write sees a
+    # truncated scan - which parses as "no passers" and silently blinds the
+    # trader for that tick. Write to a temp file in the same directory and
+    # rename: the reader sees either the old file or the complete new one.
+    tmp_path = out_path + ".tmp"
+    with open(tmp_path, "w") as f:
         f.write(text + "\n")
+    os.replace(tmp_path, out_path)
     print(text)
     print(f"\n[SAVED] {out_path}")
     return 0
