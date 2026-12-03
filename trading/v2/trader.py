@@ -112,6 +112,30 @@ def _check_option_liquidity(broker, symbol: str, cfg: OptionLiquidityConfig) -> 
         return LiquidityCheck.fail(f"Could not fetch snapshot: {e}")
 
 
+def _log_cap_block(strat, registry) -> None:
+    """Explain a silent no-proposal decision.
+
+    A strategy at its position cap returns [] from evaluate(), which is
+    indistinguishable from "the scanner found nothing". The trader then
+    logs "tick complete" and looks healthy while a qualifying setup went
+    unbought.
+
+    2026-12-03: PYPL cleared all four criteria (the first such name
+    since the bridge fix). At the 09:00 tick the strategy held 5
+    positions — an NFLX exit had been submitted but not yet filled — so
+    evaluate() returned [] and PYPL was never proposed, with nothing in
+    the log to say why. The 09:30 tick proposed it and the risk layer
+    denied it on budget. Both blocks were real; only one was visible.
+    """
+    cap = getattr(strat, "max_positions", None)
+    if cap is None:
+        return
+    held = len(registry.by_strategy(strat.name))
+    if held >= cap:
+        print(f"[trader] {strat.name}: at position cap ({held}/{cap}) "
+              f"— no entries this tick")
+
+
 def _filter_pending(proposals, open_symbols: set):
     """Drop proposals for symbols that already have a working order.
 
@@ -249,6 +273,8 @@ def main():
 
     for strat in strategies:
         proposals = _filter_pending(strat.evaluate(registry), open_symbols)
+        if not proposals:
+            _log_cap_block(strat, registry)
         for prop in proposals:
             # Option-liquidity check for option symbols (heuristic: contains expiry digits)
             if _looks_like_option(prop.symbol):
