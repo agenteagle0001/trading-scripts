@@ -138,6 +138,32 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
       but if any other scanner gets written ad hoc, the conventions must be
       checked too, not just the output format.
 
+### 2026-12-03 — the intraday runner could double-sell a position <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+- [x] **The intraday runner had no pending-order guard.** A pending order is not a
+      position, so the state file could not see it. The chain: the runner submits an
+      exit, the order is ACCEPTED but not yet filled, the runner clears `state.side`,
+      the next tick's reconcile re-adopts the position from the broker, the exit
+      condition still holds, and a SECOND exit order goes out. If the first order
+      then fills, the position is sold twice and the account goes SHORT.
+- [x] **My own 12-02 change made this three times more likely.** Widening the EOD
+      buffer from 5 to 15 minutes gave the exit three chances to flatten (14:45 /
+      14:50 / 14:55) instead of one — and the EOD exit sits in exactly the window
+      where a market order is most likely to sit unfilled. A self-inflicted risk from
+      my own fix, caught before it could fire.
+- [x] **A working SPY order now blocks every new SPY order** (EOD exit, regular
+      exit, entry). Orders for other symbols are ignored; if the order list cannot be
+      fetched the runner warns and proceeds, matching the trader's behaviour. The
+      trader has had this guard since 2026-11-26 (a DIS order sat 'accepted'
+      unfilled and the next tick bought it again); the intraday runner never did.
+- [x] **`test_intraday_pending_order.py`** drives the real `run_tick` with a fake
+      broker: a working order blocks the entry, the exit and the EOD exit; with
+      nothing in flight orders still flow; non-SPY orders do not block.
+- [ ] **Captain decision — the intraday runner still cannot short.** 422s again
+      today at RSI 75.5-81.1. The rejected-order guard keeps the state clean, but
+      the signals are still lost. Round to whole shares, scale the notional down, or
+      drop shorts.
+
 ### 2026-12-03 — the first 4/4 setup since the bridge fix, and TWO blocks stopped it <!-- project: github.com/agenteagle0001/trading-scripts -->
 
 - [x] **PYPL cleared all four criteria** (vol 1.46x, RSI 55.2, RS +3.39%, MACD above
