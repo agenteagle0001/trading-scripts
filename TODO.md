@@ -138,6 +138,32 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
       but if any other scanner gets written ad hoc, the conventions must be
       checked too, not just the output format.
 
+### 2026-12-03 — the signal feed went blind because a model provider was in cooldown <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+- [x] **The scan automation was an LLM job.** It asked an agent to run a
+      deterministic script and report its output, putting minimax between the scanner and
+      the trader. When minimax entered a **billing cooldown** the job failed four runs in
+      a row: no scan file after 11:33 CT, and the trader's 2-hour staleness guard made
+      the **14:00 CT tick run blind** — a live outage on a day with a genuine 4/4 setup
+      (PYPL). The job's own status read `ok` after it recovered; only `consecutiveErrors:
+      4` in the job state showed the two-hour gap.
+- [x] **The scan now runs from a shell wrapper as a COMMAND payload.**
+      `agents/stock-scanner/run_canonical_scan.sh` runs the canonical
+      `hourly_bullish_scan_v10.py` unchanged and trims its stdout for delivery; the full
+      output is still written by the scanner itself. No model is on the signal path, so a
+      provider outage can no longer blind the trader. Verified: the converted job runs
+      `ok`, delivers, and completes in ~5s (was ~225s via the model).
+- [x] **The scan file is now written atomically** (temp file + rename). It was written
+      with a truncate-then-write, so a reader could open a half-written file; the
+      bridge picks the newest scan by name, and a truncated scan still has its header, so
+      it parses as "no passers" and the trader concludes there was no setup. The overlap
+      is real — the scan fires at :30 past each hour and the trader also ticks at :30.
+- [ ] **Captain decision — the scan automation's delivery still goes to Telegram.** The
+      command payload's stdout is now the message, so the brief is produced by the
+      scanner rather than by a model summarising it. If you would rather have a
+      conversational summary, that needs a model back on the path and it should be a
+      SECOND, non-blocking step - never the thing that writes the file.
+
 ### 2026-12-03 — the intraday runner could double-sell a position <!-- project: github.com/agenteagle0001/trading-scripts -->
 
 - [x] **The intraday runner had no pending-order guard.** A pending order is not a
