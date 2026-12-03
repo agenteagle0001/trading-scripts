@@ -241,6 +241,67 @@ finally:
 check("3/4-only day returns nothing", _got == [], f"got {_got}")
 check("3/4-only day does NOT warn", "WARN" not in _buf.getvalue(), f"stdout={_buf.getvalue()[:200]!r}")
 
+print("== 2f. keyed-field layout (2026-12-03): gates evaluated from the row ==")
+# 2026-12-03 11:33: a scanner fork emitted a NEW layout in which every value
+# is labelled (close=/live=/RSI=/RSvsSPY=/vol=/MACD:/score=) and there is NO
+# "4/4" column at all. The bridge could not read it, so PYPL — the only
+# qualifying name that day — went missing, and because the layout had no
+# "4/4" token the "never fail silently" warning could not fire either.
+#
+# This layout must be read by evaluating the four gates from the row.
+KEYED = (
+    "AMZN   close=262.47      live=260.3 RSI=53.7   RSvsSPY=   7.02%  "
+    "vol=1.13x  MACD: BULL CROSS                   score=103.0\n"
+    "PYPL    close=58.99       live=58.16 RSI=55.2   RSvsSPY=  12.25%  "
+    "vol=1.41x  MACD: above signal, hist up        score=84.0\n"
+    "KO     close=94.58       live=94.46 RSI=48.1   RSvsSPY=  12.50%  "
+    "vol=1.36x  MACD: below signal                 score=62.0\n"
+    "MSFT   close=467.06      live=467.9 RSI=35.1   RSvsSPY=  -6.30%  "
+    "vol=0.78x  MACD: below signal, hist up        score=0.0\n"
+)
+
+
+def parse_keyed(text):
+    tmp = tempfile.mkdtemp()
+    with open(os.path.join(tmp, "20260101_0000_bullish.txt"), "w") as f:
+        f.write(text)
+    old_dir, old_max = rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS
+    rsi.SCAN_DIR = tmp
+    rsi.MAX_SCAN_AGE_HOURS = 10 ** 6
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            got = _STRAT.__new__(_STRAT)._read_scanner_qualified()
+    finally:
+        rsi.SCAN_DIR, rsi.MAX_SCAN_AGE_HOURS = old_dir, old_max
+        shutil.rmtree(tmp, ignore_errors=True)
+    return got, buf.getvalue()
+
+
+_got, _out = parse_keyed(KEYED)
+check("keyed layout yields only the name clearing all four gates",
+      [g[0] for g in _got] == ["PYPL"], f"got {_got}")
+check("keyed layout uses the live price for sizing",
+      abs(_got[0][2] - 58.16) < 0.01, f"got {_got[0][2] if _got else None}")
+check("a keyed layout with a qualifying name does NOT warn",
+      "WARN" not in _out, f"stdout={_out[:200]!r}")
+
+# AMZN clears MACD/RSI/RS but vol is 1.13x -> out. KO clears MACD? no (below
+# signal) and vol is fine -> out. MSFT fails RSI (35.1) and RS (-6.30) -> out.
+_got2, _ = parse_keyed(KEYED.replace("PYPL    close=58.99", "PYPL    close=58.99"))
+check("names failing exactly one gate are still excluded",
+      "AMZN" not in [g[0] for g in _got2] and "KO" not in [g[0] for g in _got2]
+      and "MSFT" not in [g[0] for g in _got2], f"got {_got2}")
+
+print("== 2g. an unknown KEYED layout warns instead of failing silently ==")
+_unknown = (
+    "XYZ close=100.0 rsi=50.0 rs=1.0% vol=2.0x macd=bull score=90\n"
+)
+_got3, _out3 = parse_keyed(_unknown)
+check("unknown keyed layout returns no names", _got3 == [], f"got {_got3}")
+check("unknown keyed layout emits a WARN (not silent)",
+      "WARN" in _out3, f"stdout={_out3[:200]!r}")
+
 print("== 3. non-4/4 rows are never returned ==")
 tmp = tempfile.mkdtemp()
 with open(os.path.join(tmp, "20260101_0000_bullish.txt"), "w") as fh:

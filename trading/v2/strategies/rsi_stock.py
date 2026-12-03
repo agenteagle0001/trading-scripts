@@ -27,6 +27,26 @@ MAX_PER_SECTOR = 2         # max concurrent positions per sector
 #   "DIS 125.60 68.9 22.39% 1.52x 82.6 4/4 [MRVR] bull cross (recent)"
 # Groups: sym, price, rsi, rs%, vol, score, npass, [flags]. The bracketed
 # flag block is unique to this layout and pins the N/4 token's position.
+# Keyed-field layout (2026-12-03): every value is labelled, so the four
+# gates can be evaluated from the row itself instead of trusting a pass count.
+#   "AMZN   close=262.47  live=260.3 RSI=53.7  RSvsSPY=7.02%  vol=1.13x
+#    MACD: BULL CROSS   score=103.0"
+# This layout carries NO per-name pass token, so a file in it gives the
+# bridge nothing to grep for "4/4" — it must read the fields.
+_FIELDS_LAYOUT_RE = re.compile(
+    r"^(?P<sym>[A-Z]{1,5})\s+close=(?P<close>[\d.]+)"
+    r"(?:\s+live=(?P<live>[\d.]+))?\s+"
+    r"RSI=(?P<rsi>[\d.]+)\s+"
+    r"RSvsSPY=\s*(?P<rs>[+-]?[\d.]+)%\s+"
+    r"vol=(?P<vol>[\d.]+)x\s+"
+    r"MACD:\s*(?P<macd>[A-Za-z][A-Za-z ,]*?)\s+"
+    r"score=(?P<score>[\d.]+)\s*$"
+)
+
+# A row that looks like keyed scanner data but matched no known layout.
+# If several of these exist and nothing parsed, the layout is unknown.
+_GENERIC_KEYED_ROW_RE = re.compile(r"^[A-Z]{1,5}\s+\S*.*=")
+
 _TERSE_RANKED_RE = re.compile(
     r"^([A-Z]{1,5})\s+([\d.]+)\s+([\d.]+)\s+([+-]?[\d.]+)%\s+([\d.]+)x\s+([\d.]+)\s+(\d)/4\s+\[[A-Z\-]+\]"
 )
@@ -197,6 +217,24 @@ class RSIStockStrategy(Strategy):
                         qualified.append((m.group(1), float(m.group(6)), float(m.group(2))))
                     continue
 
+                # --- keyed-field layout (2026-12-03): evaluate the gates ---
+                # The row states every gate's input, so qualification is
+                # computed here rather than read from a pass column.
+                fm = _FIELDS_LAYOUT_RE.match(line)
+                if fm:
+                    macd_txt = fm.group("macd").strip().upper()
+                    macd_ok = ("BULL CROSS" in macd_txt
+                               or ("ABOVE SIGNAL" in macd_txt and "HIST UP" in macd_txt))
+                    rsi_ok = 40 <= float(fm.group("rsi")) <= 70
+                    vol_ok = float(fm.group("vol")) > 1.2
+                    rs_ok = float(fm.group("rs")) > 0
+                    if macd_ok and rsi_ok and vol_ok and rs_ok:
+                        # Prefer the live price for sizing (a market order
+                        # pays near it); fall back to the signal-bar close.
+                        px = float(fm.group("live") or fm.group("close"))
+                        qualified.append((fm.group("sym"), float(fm.group("score")), px))
+                    continue
+
                 # --- v8 format (2026-11-12+): trailing "Score N/4" ---
                 # e.g. "DIS 121.68 67.2 +12.16 2.02 2.50 +7.56 MACD>SIG rising 110.5 4/4"
                 # The MACD column may be multi-word, so read the two trailing
@@ -251,6 +289,18 @@ class RSIStockStrategy(Strategy):
             # warning is the only thing that would have surfaced it.
             # (Only "4/4" counts — a file full of 3/4 names is a normal
             # no-setup day and must not warn.)
+            # A keyed-field layout (2026-12-03) carries NO "4/4" token, so the
+            # check below could not fire for it. That is how the 11:33 file
+            # passed the bridge silently and PYPL went missing: the file
+            # changed shape AND dropped the pass column in the same edit.
+            # Count rows that look like keyed scanner data; if there are some
+            # and none of them parsed, the layout is unknown.
+            keyed_rows = len(_GENERIC_KEYED_ROW_RE.findall(content))
+            if not qualified and keyed_rows:
+                print(f"[rsi_stock] WARN: scan file {os.path.basename(latest)} has {keyed_rows} "
+                      f"keyed-field rows but none were parsed — unknown layout, "
+                      f"signals will be MISSED (0 of {len(files)} files scanned)")
+
             if not qualified and re.search(r"\b4/4\b", content):
                 print(f"[rsi_stock] WARN: scan file {os.path.basename(latest)} contains a 4/4 pass "
                       f"but no qualified name was parsed — unknown layout, "
