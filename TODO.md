@@ -108,6 +108,36 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 
 > Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
 
+### 2026-12-03 — the scan cron job was writing a new scanner every run <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+- [x] **The bridge read the 11:33 scan as EMPTY.** The file arrived in a new
+      layout (every value labelled: `close=`/`live=`/`RSI=`/`RSvsSPY=`/`vol=`/
+      `MACD:`/`score=`) with **no `4/4` column at all**. The bridge returned `[]`
+      while still reading PYPL from the older files, and because the layout had
+      no `4/4` token the "never fail silently" warning could not fire either.
+      Silent blindness, the exact November failure shape.
+- [x] **The bridge now reads the keyed-field layout**, evaluating the four gates
+      from the row itself (MACD bullish / RSI 40-70 / vol >1.2x / RS > 0) rather
+      than from a pass column, and uses the live price for sizing. The warning
+      guard also counts keyed-field rows, so a future unknown layout cannot pass
+      silently again whatever its shape. `test_scan_parser.py` covers both.
+- [x] **Root cause fixed at the source: the cron job's own payload.** It told
+      the agent to "Compute these from yfinance OHLCV data... Save the full scan
+      to ...", so every run re-derived the indicators and the format drifted on
+      its own — five format breaks since 10-23. The payload now runs the canonical
+      `hourly_bullish_scan_v10.py` and reports its output, and explicitly forbids
+      writing a new scanner. OpenClaw's security and delivery wrappers were kept
+      verbatim.
+- [ ] **Captain decision — the fork also changed the SIGNAL, not just the
+      format.** The 11:33 fork computed RS vs SPY over **63d** instead of the
+      established **20d**, and a volume baseline that **includes** the signal bar
+      instead of excluding it. **Six names flip the RS gate** on those two changes
+      alone (AMD, AVGO, GOOGL, INTC, MSFT, TXN). Today's qualifying set happened
+      to be identical (PYPL), but the fork was computing a different signal.
+      The cron payload is fixed, so future runs use the canonical conventions —
+      but if any other scanner gets written ad hoc, the conventions must be
+      checked too, not just the output format.
+
 ### 2026-12-03 — the first 4/4 setup since the bridge fix, and TWO blocks stopped it <!-- project: github.com/agenteagle0001/trading-scripts -->
 
 - [x] **PYPL cleared all four criteria** (vol 1.46x, RSI 55.2, RS +3.39%, MACD above
