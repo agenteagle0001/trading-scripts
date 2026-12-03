@@ -164,6 +164,18 @@ Two fixes, both in `core/session.py`:
 
 **Rule:** a network dependency on the critical path of an exit is a missing retry. Ask "if this call times out at the worst possible moment, what is the state?" — for a 5-minute window the answer was "position rides overnight."
 
+### A forked scanner silently changes the SIGNAL, not just the format (2026-12-03) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The 11:33 CT scan arrived in a brand-new layout (every value labelled: `close=`/`live=`/`RSI=`/`RSvsSPY=`/`vol=`/`MACD:`/`score=`) and with **no `4/4` pass column at all**. Two consequences, both silent:
+
+1. The bridge could not read it, so it returned `[]` while still reading PYPL from the older files. The only qualifying name that day went missing — and because the layout had no `4/4` token, even the "never fail silently" warning could not fire. The bridge was blind exactly the way that cost eight days of entries in November, and it said nothing.
+2. The fork also changed the **conventions**: RS vs SPY over **63d** instead of the established 20d, and a volume baseline that **includes** the signal bar instead of excluding it. Six names flip the RS gate on those two changes alone (AMD, AVGO, GOOGL, INTC, MSFT, TXN). Today's qualifying set happened to be identical (PYPL), but the fork was computing a *different signal*, not the same one in different clothes.
+
+**Root cause: the cron job's own payload told the agent to write the scan from scratch each run** ("Compute these from yfinance OHLCV data... Save the full scan to ..."). Every run re-derived the indicators, so the format and the conventions drifted on their own. Fixed at the source: the payload now says to run `hourly_bullish_scan_v10.py` and report its output, and explicitly forbids writing a new scanner.
+
+**Rules:**
+- **A scanner format change is a signal change.** When a fork also changes an RS window or a baseline, the gates no longer mean what they meant. Pin the conventions, not just the layout.
+- **A bridge that cannot recognise a layout must say so**, whatever the layout looks like. The warning now also counts keyed-field rows, so a future format change cannot pass silently again.
+
 ### Partial daily bars break volume gates — and the canonical scanner must be tracked (2026-12-02) <!-- project: github.com/agenteagle0001/trading-scripts -->
 A fresh scanner written from scratch to "fix" a volume drought reported **0.14-0.57x for all 30 names**. The drought was an artifact: yfinance's last daily row during market hours is a PARTIAL bar, so comparing intraday-so-far volume against a full-day 20d average makes every ratio look tiny and silently fails the "volume > 1.2x" gate. `hourly_bullish_scan_v10.py` already trims the partial bar via `session_is_closed()`.
 
