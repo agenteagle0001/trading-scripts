@@ -176,6 +176,18 @@ The 11:33 CT scan arrived in a brand-new layout (every value labelled: `close=`/
 - **A scanner format change is a signal change.** When a fork also changes an RS window or a baseline, the gates no longer mean what they meant. Pin the conventions, not just the layout.
 - **A bridge that cannot recognise a layout must say so**, whatever the layout looks like. The warning now also counts keyed-field rows, so a future format change cannot pass silently again.
 
+### A model provider was on the critical path of the signal feed (2026-12-03) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The hourly scan automation was an **agentTurn** job: an LLM was asked to run a deterministic Python script and report its output. That put a model provider between the scanner and the trader.
+
+2026-12-03: the minimax provider entered a **billing cooldown**. The job failed four runs in a row. No scan file was written after 11:33 CT, and the trader's 2-hour staleness guard made the **14:00 CT tick run blind** — a live outage of the signal path, on a day when PYPL was a genuine 4/4 setup. A billing state, not a bug, silently stopped the feed.
+
+**Rules:**
+- **A deterministic script must not be reached through a model.** If the output is computed by code, run the code. An LLM in the loop adds latency, cost, and a failure mode that has nothing to do with the data.
+- **Check what is actually on the critical path before trusting a green status.** The job's own state showed `lastRunStatus: ok` after it recovered, but it had been erroring for two hours and nothing surfaced it. `consecutiveErrors: 4` in the job state is the signal.
+- **The scanner must never be forked.** An LLM asked to "run the scan" will sometimes re-derive the indicators instead, changing the signal underneath (RS over 63d instead of 20d, a volume baseline that includes the signal bar). Six names flip the RS gate on those two changes alone. A separate session hit this on 12-03; the canonical scanner now runs from a shell wrapper (`agents/stock-scanner/run_canonical_scan.sh`) and the automation is a **command** payload, so no model is involved at all.
+
+Also fixed: the scanner wrote its output with a truncate-then-write, so a reader could open a half-written file. The bridge picks the newest scan by name, and a truncated scan still has its header — so it parses as "no passers" and the trader concludes there was no setup. The write is now a rename, and the overlap is real: the scan fires at :30 past each hour and the trader also ticks at :30.
+
 ### Partial daily bars break volume gates — and the canonical scanner must be tracked (2026-12-02) <!-- project: github.com/agenteagle0001/trading-scripts -->
 A fresh scanner written from scratch to "fix" a volume drought reported **0.14-0.57x for all 30 names**. The drought was an artifact: yfinance's last daily row during market hours is a PARTIAL bar, so comparing intraday-so-far volume against a full-day 20d average makes every ratio look tiny and silently fails the "volume > 1.2x" gate. `hourly_bullish_scan_v10.py` already trims the partial bar via `session_is_closed()`.
 
