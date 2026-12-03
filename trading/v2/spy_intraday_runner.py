@@ -119,6 +119,31 @@ def fetch_snapshot(broker: Broker, symbol: str = "SPY") -> Optional[dict]:
         return None
 
 
+def working_orders(broker: Broker, symbol: str = "SPY") -> list:
+    """Working (open) orders at the broker for `symbol`.
+
+    A pending order is not a position, so the state file cannot see it. The
+    runner has no other record of it, which means an exit that is ACCEPTED
+    but not yet filled is invisible: the state is cleared, the next tick's
+    reconcile re-adopts the position from the broker, and the exit fires a
+    second time. If the first order then fills, the position is sold twice
+    and the account goes SHORT.
+
+    The EOD exit is the sharpest case. It sits in a narrow window right
+    before the close, where a market order is most likely to sit unfilled,
+    and the window is walked by several ticks.
+
+    The trader has had this guard since 2026-11-26 (a DIS order sat
+    'accepted' unfilled and the next tick bought the symbol a second
+    time); the intraday runner never got one.
+    """
+    try:
+        return [o for o in broker.get_orders(status="open") if o.get("symbol") == symbol]
+    except Exception as e:
+        log(f"  WARN: could not fetch open orders ({e}) — pending-order check skipped")
+        return []
+
+
 def reconcile_state_with_broker(broker: Broker, state: IntradayState) -> IntradayState:
     """Sync local state with the actual broker position.
 
@@ -228,9 +253,18 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
     except Exception as e:
         log(f"  WARN: could not fetch account: {e}")
 
+    # Any working order for SPY blocks a NEW order for the same symbol.
+    # Fetched once per tick, after the cheap gates, before any order decision.
+    working = working_orders(broker)
+
     # ── EOD exit ──
     # Flatten before the close, using the calendar's close time.
     if state.side and now >= eod_exit_time(close_dt):
+        if working:
+            log(f"  EOD exit: a working order for SPY is already in flight "
+                f"({len(working)}) — waiting for it to fill")
+            save_state(state)
+            return
         log(f"  EOD exit: closing {state.side} {state.qty} @ ~{last_close}")
         try:
             order = broker.submit_order(__import__("core.broker", fromlist=["Order"]).Order(
@@ -281,6 +315,11 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
             exit_reason = "rsi_reverted_50"
 
         if exit_reason:
+            if working:
+                log(f"  EXIT {state.side} qty={state.qty} reason={exit_reason}: a working "
+                    f"order for SPY is already in flight ({len(working)}) — waiting for it to fill")
+                save_state(state)
+                return
             log(f"  EXIT {state.side} qty={state.qty} entry={state.entry_price:.2f} "
                 f"now={current_price:.2f} pl={pl_pct:+.2%} reason={exit_reason}")
             try:
@@ -346,6 +385,12 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
     qty = round(notional / current_price, 2)
     if qty < 0.01:
         log("  position size too small, skipping")
+        save_state(state)
+        return
+
+    if working:
+        log(f"  ENTRY {entry_side}: a working order for SPY is already in flight "
+            f"({len(working)}) — not stacking another")
         save_state(state)
         return
 
