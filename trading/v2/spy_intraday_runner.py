@@ -192,9 +192,15 @@ def reconcile_state_with_broker(broker: Broker, state: IntradayState) -> Intrada
     return state
 
 
-def run_tick(broker: Broker, strategy: SpyIntradayMeanRev) -> None:
-    """Single tick: decide whether to enter, exit, or hold."""
-    now = datetime.now(CENTRAL)
+def run_tick(broker: Broker, strategy: SpyIntradayMeanRev, now: datetime = None) -> None:
+    """Single tick: decide whether to enter, exit, or hold.
+
+    `now` is injectable so tests can pin the clock. The EOD exit only fires
+    after close minus EOD_BUFFER_MINUTES, so a test that reads the wall clock
+    exercises that path for only part of the day and passes vacuously the
+    rest of the time — a green test that is not testing anything.
+    """
+    now = now if now is not None else datetime.now(CENTRAL)
     today = now.date().isoformat()
 
     state = load_state()

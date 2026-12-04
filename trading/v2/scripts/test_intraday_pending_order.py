@@ -64,7 +64,8 @@ def check(label, cond, detail=""):
 
 
 CENTRAL = ZoneInfo("America/Chicago")
-TODAY = datetime.now(CENTRAL).date().isoformat()
+_TODAY = datetime.now(CENTRAL).date()
+TODAY = _TODAY.isoformat()
 
 
 class FakeBroker:
@@ -88,6 +89,20 @@ class FakeBroker:
     def submit_order(self, order):
         self.submitted.append(order)
         return {"id": f"order-{len(self.submitted)}", "status": "accepted"}
+
+
+# A fixed clock. The EOD exit only fires after close minus EOD_BUFFER_MINUTES,
+# so a test that reads the wall clock exercises that path for only part of the
+# day and passes vacuously the rest of the time. Every case below says which
+# part of the session it is simulating.
+#
+# The clock is anchored to TODAY, not to a literal date. run_tick() rolls the
+# state to a fresh one whenever state.date != now.date(), so a hardcoded
+# clock stops matching state.date on the next day and the position under test
+# is silently wiped before the exit path is reached. That is the same
+# date-dependence bug this suite already had once.
+MID_SESSION = datetime(_TODAY.year, _TODAY.month, _TODAY.day, 11, 0, tzinfo=CENTRAL)   # 11:00 CT
+EOD_WINDOW = datetime(_TODAY.year, _TODAY.month, _TODAY.day, 14, 50, tzinfo=CENTRAL)   # 14:50 CT
 
 
 def run_tick(broker, state, bars=None, now=None):
@@ -123,7 +138,7 @@ def run_tick(broker, state, bars=None, now=None):
                                       position_pct=0.05, max_daily_loss_pct=0.01,
                                       eod_exit_hour=15, eod_exit_minute=55,
                                       no_entry_first_min=0)
-        runner.run_tick(broker, strategy)
+        runner.run_tick(broker, strategy, now=now if now is not None else MID_SESSION)
     finally:
         for k, v in originals.items():
             setattr(runner, k, v)
@@ -159,9 +174,53 @@ print("\n== 3. a working order blocks the EOD exit ==")
 broker = FakeBroker(working=[{"symbol": "SPY", "side": "sell", "id": "w1"}])
 state = IntradayState(date=TODAY, side="long", qty=10.0, entry_price=130.0,
                       current_equity=25000.0)
-run_tick(broker, state)
+run_tick(broker, state, now=EOD_WINDOW)
 check("no EOD exit order was submitted while one was in flight",
       len(broker.submitted) == 0, f"submitted {len(broker.submitted)}")
+
+print("\n== 3b. the EOD exit DOES fire when nothing is in flight (proof the case above is not vacuous) ==")
+broker = FakeBroker(working=[])
+state = IntradayState(date=TODAY, side="long", qty=10.0, entry_price=130.0,
+                      current_equity=25000.0)
+run_tick(broker, state, now=EOD_WINDOW,
+         bars=pd.Series([200.0 - i * 0.5 for i in range(60)]))
+check("an EOD exit order IS submitted at 14:50 CT with nothing in flight",
+      len(broker.submitted) == 1, f"submitted {len(broker.submitted)}")
+
+print("\n== 3c. and the EOD exit does NOT fire mid-session (the exit is not unconditional) ==")
+broker = FakeBroker(working=[])
+state = IntradayState(date=TODAY, side="long", qty=10.0, entry_price=130.0,
+                      current_equity=25000.0)
+run_tick(broker, state, now=MID_SESSION,
+         bars=pd.Series([200.0 - i * 0.5 for i in range(60)]))
+check("no EOD exit order is submitted at 11:00 CT",
+      len(broker.submitted) == 0, f"submitted {len(broker.submitted)}")
+
+print("\n== 3d. the mid-session case above is not passing because the REGULAR exit fired either ==")
+# The runner has a second exit path: target, stop, and rsi_reverted_50. A
+# long position with RSI >= 50 exits on that path at 11:00, which submits an
+# order and would make "no order submitted" pass for entirely the wrong
+# reason. Use a position that no regular exit can trigger (flat P&L, RSI
+# below 50) so the only exit that could fire is the EOD one.
+broker = FakeBroker(working=[])
+state = IntradayState(date=TODAY, side="long", qty=10.0, entry_price=130.0,
+                      current_equity=25000.0)
+run_tick(broker, state, now=MID_SESSION,
+         bars=pd.Series([200.0 - i * 0.5 for i in range(60)]))
+check("the mid-session position triggers no regular exit either",
+      len(broker.submitted) == 0,
+      "a regular exit here would make case 3c pass for the wrong reason")
+
+print("\n== 3e. a position the REGULAR exit DOES close, mid-session ==")
+# Proof that 3d is not vacuous: same clock, but RSI >= 50 on a long position,
+# which the rsi_reverted_50 rule closes. An order IS submitted.
+broker = FakeBroker(working=[])
+state = IntradayState(date=TODAY, side="long", qty=10.0, entry_price=130.0,
+                      current_equity=25000.0)
+run_tick(broker, state, now=MID_SESSION,
+         bars=pd.Series([100.0 + i * 0.5 for i in range(60)]))
+check("the regular RSI-revert exit does fire mid-session",
+      len(broker.submitted) == 1, f"submitted {len(broker.submitted)}")
 
 print("\n== 4. with NO working order, orders still flow ==")
 broker = FakeBroker(working=[])
