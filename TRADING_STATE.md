@@ -15,7 +15,12 @@
 
 - **Telegram session** (Colton via mobile) works on the "simple" traders in `trading/`
 - **Main session** manages the crontab and the "v2" system at `trading/v2/`
-- **v2 is healthy as of 2026-11-30.** Scanner→bridge→trader chain works end to end: the bridge fix (11/23) delivered its first live trade (DIS 4/4, 39 shares, filled 11/27 08:36 CT).
+- **v2 is healthy as of 2026-12-03.** The signal path no longer depends on a model: the
+  scan automation is a **command payload** running the canonical scanner via
+  `agents/stock-scanner/run_canonical_scan.sh`. On 12/03 a minimax billing cooldown made the
+  old LLM job fail four runs and the 14:00 CT trader tick ran BLIND — no model is on that
+  path now.
+- **v2 was healthy as of 2026-11-30.** Scanner→bridge→trader chain works end to end: the bridge fix (11/23) delivered its first live trade (DIS 4/4, 39 shares, filled 11/27 08:36 CT).
 - **Session hours now come from the broker's calendar** (`core/session.py`, 11/30) — half days and holidays handled, DST followed, trader fails closed on a closed market.
 - **Watch for format drift in the scanner output** — it has changed 5 times since 10/23 and each change silently blinded the bridge. Prefer the `.json` sidecar; the bridge now warns loudly instead of returning `[]` quietly.
 - **Root cause of the "fix → revert" pattern**: the two sessions didn't know about each other
@@ -85,6 +90,39 @@ Only the v2 system is active. The simple traders' lines are NOT present.
 5. **RESOLVED (11/30)**: the intraday runner's empty SPY bar fetches. Alpaca's `limit` returns the OLDEST N bars of the window, not the newest, so the RSI window froze once the day exceeded 100 bars, and holidays/half days broke the session gates entirely. Now: tail of a full-day fetch, calendar-driven session hours.
 
 6. **OPEN — intraday runner cannot short (11/30).** `qty = round(notional/price, 2)` produces a fractional size; Alpaca rejects fractional short sales (422 "fractional orders cannot be sold short"). The short side is 100% inert and the strategy has never once shorted. Paper account, so no real money at risk. Needs the Captain's call: round shorts to whole shares, scale the notional down, or drop shorts.
+
+8. **RESOLVED (12/03) — a model provider was on the critical path of the signal feed.** The
+   hourly scan automation was an `agentTurn` job, so minimax sat between the deterministic
+   scanner and the trader. A **billing cooldown** made it fail four runs in a row; no scan file
+   was written after 11:33 CT and the trader's 2h staleness guard made the 14:00 CT tick run
+   blind — on a day with a genuine 4/4 setup (PYPL). Now a command payload; no model involved.
+   **Rule: if the output is computed by code, run the code.**
+
+9. **RESOLVED (12/03) — the scan file was written non-atomically.** Truncate-then-write meant a
+   reader could open a half-written scan; the bridge picks the newest file by name and a
+   truncated scan still has its header, so it parsed as "no passers" and the trader concluded
+   there was no setup. Silent, like the 11/12-11/20 blindness. Now written via temp file +
+   rename. The overlap was real: the scan fires at :30 past each hour and the trader also
+   ticks at :30.
+
+10. **RESOLVED (12/03) — the intraday runner could double-sell.** It had no pending-order
+    guard: an exit that was accepted but not yet filled was invisible, so the state was
+    cleared, the next tick's reconcile re-adopted the position, and a second exit order went
+    out. If the first order then filled, the position would be sold twice and the account
+    would go SHORT. A working SPY order now blocks every new SPY order. The trader has had
+    this guard since 11/26; the intraday runner never did.
+
+11. **OPEN — a strategy at its position cap is now LOGGED, but the cap still contradicts the
+    budget (12/03).** `rsi_stock` wants 5 x $5,000 = $25,000 but the risk budget is 25% of
+    buying_power (~$17.8k), and buying_power FALLS as positions open, so the cap is a
+    ratchet. PYPL cleared all four criteria and was DENIED on budget. **Captain decision.**
+
+12. **OPEN — a parallel session's edit broke a test (12/03), now fixed.** Another session made
+    `run_tick()` take an injectable clock (a good change) but its test pinned the clock to a
+    literal date while `state.date` is TODAY — so from the next day the runner's day-roll
+    wiped the position and the test broke. It also conflated "no EOD exit" with "no order at
+    all", which the runner's regular RSI-revert exit path breaks. Fixed in `78ae8e9`. **Watch
+    for this: a test that pins a literal date breaks the day after it is written.**
 
 7. **OPEN — scanner format drift is a standing risk (11/30).** Five format changes since 10/23, two of which cost real trading time (8 days silent on 11/12-11/20). The `.json` sidecar is the stable contract; text layout is the fallback. Any new scanner output format must land in `test_scan_parser.py` the same day, or the bridge goes blind without saying so.
 
@@ -326,3 +364,43 @@ update fails silently, not loudly.
 Thanksgiving exposed it: the trader ticked 14 times on a closed market and put a DIS 4/4 buy into a market that never opened. Alpaca held it overnight and filled it the next morning at a price nothing had validated. The same class of failure as the 11/12-11/20 bridge outage — a system that looks healthy because it never complains.
 
 **Verification**: `test_scan_parser.py`, `test_pending_order_guard.py`, `test_session_hours.py` all pass. Trader and runner both ticked live and behaved correctly in-session.
+
+## 2026-12-03 ~18:15 CT — Main session: signal path is model-free, scan written atomically, intraday double-sell closed <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+Four defects found and fixed, plus one coordination failure.
+
+**Signal-feed outage (live).** The scan automation was an `agentTurn` job — an LLM ran a
+deterministic script — so minimax sat between the scanner and the trader. A **billing
+cooldown** failed four runs in a row: no scan file after 11:33 CT, and the trader's 2h
+staleness guard made the **14:00 CT tick run blind** on a day with a genuine 4/4 setup
+(PYPL). The job's own status read `ok` once it recovered; only `consecutiveErrors: 4` in the
+job state showed the gap. Now a **command payload** running
+`agents/stock-scanner/run_canonical_scan.sh` — no model on the path. Verified end to end:
+`ok`, delivered, ~5s per run (was ~225s via the model).
+
+**Scan file written atomically** (`da332ed`). It was truncate-then-write, so a reader could
+open a half-written file; the bridge picks the newest scan by name and a truncated scan still
+has its header, so it parsed as "no passers" — silent, exactly like the 11/12-11/20 blindness.
+
+**Intraday double-sell closed** (`221776d`). No pending-order guard: an exit accepted but not
+yet filled was invisible, the state was cleared, the next tick's reconcile re-adopted the
+position, and a second exit order went out. If the first order then filled, the position
+would be sold twice and the account would go SHORT. My own 12/02 change (widening the EOD
+buffer 5→15 min) made this three times more likely, in exactly the window where a market
+order sits unfilled. A working SPY order now blocks every new SPY order.
+
+**A parallel session's edit broke a test** (`78ae8e9`). Another session made `run_tick()`
+take an injectable clock — correct, since the EOD exit otherwise only gets tested part of the
+day — but pinned the clock to a literal date while `state.date` is TODAY, so from the next
+day the day-roll wiped the position under test. It also conflated "no EOD exit" with "no
+order at all", which the regular RSI-revert path breaks. Fixed and committed together with
+their runner change, since the test depends on it.
+
+**Crontab: unchanged by anyone.** Verified after the parallel session's edits. Nothing
+references the legacy scanner scripts it deleted.
+
+**Not committed (another session's work, left alone):** `BOOTSTRAP.md` (deleted),
+`HEARTBEAT.md` (emptied), and the legacy `agents/stock-scanner/` cleanup
+(`bull_scan.py`, `bullish_scan.py`, `scan.py`, `scan_bullish.py`, `scanner.py`,
+`scan_cron.sh`, `README.md`, `scan_venv/pyvenv.cfg`). The canonical scanner and the
+automation are unaffected — verified the wrapper still runs clean end to end.
