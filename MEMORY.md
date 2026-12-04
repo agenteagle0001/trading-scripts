@@ -188,6 +188,23 @@ The hourly scan automation was an **agentTurn** job: an LLM was asked to run a d
 
 Also fixed: the scanner wrote its output with a truncate-then-write, so a reader could open a half-written file. The bridge picks the newest scan by name, and a truncated scan still has its header — so it parses as "no passers" and the trader concludes there was no setup. The write is now a rename, and the overlap is real: the scan fires at :30 past each hour and the trader also ticks at :30.
 
+### A configured model can still be unselectable (2026-12-03)
+
+`agents.defaults.modelPolicy.allow` is a **non-empty allowlist of override refs**. It gates every *explicit* model selection — `/model`, session overrides, `--model`, `sessions_spawn model=`, `openclaw infer model run --model`. It does **not** gate the configured primary or the fallback chain, which is why a model can be serving traffic and still be unselectable.
+
+The failure looks like a permissions error, not a policy error:
+
+```
+Model override "ollama/qwen3:14b" is not allowed for agent "main" by
+agents.defaults.modelPolicy.allow. Add "ollama/qwen3:14b" or "ollama/*" ...
+```
+
+**What happened on 2026-12-03.** `ollama/qwen3:14b` was fully set up — downloaded (9.3 GB), in `models.providers.ollama.models` with a complete entry, aliased, and already fallback #2 — and still could not be selected, because the allowlist did not list it. The allowlist had also drifted from the config in two more ways: it was missing **the primary model itself** (`minimax/MiniMax-M3`) and a configured sibling (`minimax-portal/MiniMax-M2.7`).
+
+**The rule:** the allowlist is a *second* place every model must be registered, and it drifts silently — nothing warns that a configured model is not selectable. When adding a model, set it in BOTH `models.providers.<id>.models` AND `agents.defaults.modelPolicy.allow`, and re-read the allowlist against the primary + fallbacks + provider models. The cheaper alternative is to empty the list (permits any model), which is what "Omit it or set `[]` to allow any model" means.
+
+**Also:** a placeholder URL and a placeholder credential fail the same confusing way. A `your-model-provider.com` in a tool call looks like a permissions failure but is a DNS failure — same shape as the `***`-as-a-secret bug in the api-curl-auth skill.
+
 ### Partial daily bars break volume gates — and the canonical scanner must be tracked (2026-12-02) <!-- project: github.com/agenteagle0001/trading-scripts -->
 A fresh scanner written from scratch to "fix" a volume drought reported **0.14-0.57x for all 30 names**. The drought was an artifact: yfinance's last daily row during market hours is a PARTIAL bar, so comparing intraday-so-far volume against a full-day 20d average makes every ratio look tiny and silently fails the "volume > 1.2x" gate. `hourly_bullish_scan_v10.py` already trims the partial bar via `session_is_closed()`.
 
