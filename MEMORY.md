@@ -264,6 +264,52 @@ Backtest of 10 near-miss names (passed 3 of 4 filters, failed volume only) from 
 - Trade size $4 fixed (`TARGET_DOLLAR = 4.00` in executor.py)
 - **Oct 2026 was -$8.31, first losing month since June.** Watch whether the widened hours recover it.
 
+### A Kalshi trader can be alive in the log and dead in reality (2026-12-06) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The Kalshi BTC trader logged every 5 minutes for ~12 days while placing **zero** trades.
+Four independent causes, each invisible from the log alone:
+1. `requests.get` with **no timeout** wedged a `live_trader.py --once` process for 3.9 days
+   (socket in CLOSE_WAIT). The 5-min cron kept spawning replacements. Always set `timeout=`.
+2. Kalshi splits collateral per `exchange_index`. $52.12 total, but only **$2.49 on shard 2**
+   (where KXBTC15M books); $49.62 sat on shard 0 and was not spendable there. Every order
+   returned `400 insufficient_balance`.
+3. `get_position()` returned *any* market position. A `KXMVECROSSCATEGORY` election-market
+   position made the trader believe it was already in a position and skip every cycle — and
+   the stale-date regex did not match that ticker, so the stale-clear branch never ran.
+   **Filter positions to the series you trade.**
+4. The ledger assigned win/loss P&L to orders that never filled. A GTC order can report
+   `fill_count 0.00` at placement and never fill. Ledger claimed **+$144.66**; truth was
+   **-$68.70** — a **$213.36** overstatement. Settlements are authoritative (they include
+   fees); fills only prove whether an order traded. Reconcile against both.
+
+### Kalshi monthly truth was masked by phantom P&L (2026-12-06) <!-- project: github.com/agenteagle0001/trading-scripts -->
+From the settlements API: Sep **+$1.68** | Oct **-$33.32** | Nov **-$37.06**. The strategy was
+losing money while the ledger showed it up. Check realized P&L against settlements before
+believing any strategy edge claim.
+
+### Kalshi request-signing and balance quirks (2026-12-06) <!-- project: github.com/agenteagle0001/trading-scripts -->
+- Kalshi signs the request path **without** the query string; the query string goes on the URL
+  only. Signing path+query returns `401 INCORRECT_API_KEY_SIGNATURE`.
+- `GET /trade-api/v2/member/balance` is **404**. The working endpoint is
+  `GET /trade-api/v2/portfolio/balance` -> `balance_breakdown[]` per `exchange_index`.
+- `GET /trade-api/v2/portfolio/events/orders` (the V2 order endpoint) **404s**. The working
+  endpoint is `POST /trade-api/v2/portfolio/events/orders`.
+- `round(TARGET/price)` overshot the $4.00 risk cap on 38 price points ($0.88 -> 5 contracts =
+  $4.40). Use floor division so `price * count <= cap` always holds.
+
+### Cache usage: the plan was never the problem (2026-12-06)
+Measured from the agent SQLite (`transcript_events.event_json` -> `message.usage`):
+22,572 turns, input 248.4M, output 2.59M, **cacheRead 524.8M**, cacheWrite 40.4M,
+total cost **$86.11**, **cache hit ratio 67.9%**. Caching was ON and working.
+- `minimax/MiniMax-M3`: 88.9% hit, $27.91. `minimax/MiniMax-M2.7`: **43.7% hit, $57.74** — the
+  cost driver (huge fresh input, poor reuse). `minimax-portal/MiniMax-M2.1`: $0.00 (unbilled).
+- **What drives cache reads**: aged sessions re-reading a large accumulated prefix. The biggest
+  single session read 304.7M tokens at 94% hit; the most expensive had a 24.5% hit ratio.
+- **Fixed cost on every turn**: always-injected workspace context ~25k tokens (TODO.md 7.7k,
+  MEMORY.md 6.8k, TRADING_STATE.md 5.3k, DREAMS.md 2.6k, AGENTS.md 1.9k). Shrink these files
+  to shrink the cached prefix.
+- **Usage window**: `openclaw status --usage` -> MiniMax Coding Plan, **5h window, % left,
+  resets in ~N minutes**. Windows are provider-side quotas, not per-message cost.
+
 ## Cross-session coordination <!-- project: github.com/agenteagle0001/trading-scripts -->
 
 Two OpenClaw sessions work on this system without seeing each other. Coordination layer:
@@ -280,7 +326,7 @@ Two OpenClaw sessions work on this system without seeing each other. Coordinatio
 - [ ] Test and verify Telegram integration (done)
 - [ ] Update SOUL.md with these nuances
 - [ ] Decide: v2 crontab integrity check - alarm-only or authoritative?
-- [ ] SPY ML retrain (model is 189 days stale)
+- [ ] SPY ML retrain (model `trading/spy_model.pkl` is 69 days stale, not 189 - TODO.md is wrong)
 - [ ] Volume filter - keep 1.0-1.2x per backtest; consider a trend filter for more signals
 - [ ] Review rsi_stock TP/SL bands (8% TP / 4% SL / 4% trail) now that the bridge fires
 - [ ] Git repo for trading-scripts (no version control, and the crontab was reverted twice)

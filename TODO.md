@@ -449,3 +449,34 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 - **2026-10-23 09:09** — telegram session: scanner parser fixed, bridge firing.
 - **2026-10-12 10:48** — telegram session: vix_spread_matrix chain fix verified.
 - **2026-09-30 13:30** — telegram session: created this file + cross-session protocol.
+
+### Kalshi BTC trader — RESTART + REPAIR (2026-12-06)
+- [x] **Two hung `live_trader.py --once` processes** (started Dec 2 22:55 and Dec 3 07:05,
+      alive 3.9 + 3.6 days). Killed by explicit PID. Root cause: `requests.get` calls
+      with **no timeout** in `kalshi/executor.py` (get_realized_vol OHLC, get_position,
+      check_orders_in_market) — a stalled read wedged the process forever while the
+      5-min cron kept spawning replacements. Added `timeout=` to all three.
+- [x] **Trading had been dead since 2026-11-25 02:42 UTC** (last real fill). 157 order
+      attempts were rejected `400 insufficient_balance`. Cause: collateral is split per
+      exchange shard — $52.12 total but only **$2.49 on shard 2** (where KXBTC15M books);
+      $49.62 sat on shard 0 and was not spendable there. `execute_trade` now caps
+      sizing by cash actually available on the trading shard.
+- [x] **Silent no-trade loop**: `get_position()` returned ANY market position, and the
+      account holds a `KXMVECROSSCATEGORY` election-market position, so the trader
+      believed it was already in a position and skipped every cycle. The stale-date
+      regex did not match that ticker, so the stale-clear branch never ran and the
+      block was permanent. `get_position()` now filters to the `KXBTC` series.
+- [x] **Ledger overstated P&L by $213.36**: claimed **+$144.66**, truth was **-$68.70**.
+      653 trades that never filled carried win/loss P&L (a GTC order can report
+      fill_count 0.00 and never fill). Added `kalshi/reconcile_ledger.py` (fills +
+      settlements APIs as truth) — ledger now reconciles to the API at **-$68.70,
+      delta $0.00**. `live_trader.resolve_trades()` rewritten to use settlements
+      (authoritative; includes fees) and to allocate across duplicate rows.
+- [x] **Monthly truth from settlements** (was masked by the phantom ledger):
+      Sep +$1.68 | Oct -$33.32 | Nov -$37.06. The strategy was losing money.
+- [x] **Sizing overshot the risk cap**: `round(TARGET/price)` exceeded $4.00 on 38
+      price points (e.g. $0.88 -> 5 contracts = $4.40). Now floor division.
+- [ ] **Kalshi entry rounding** — `execute_trade` still sends `price` at 2 decimals.
+      Live fills show 3.98 contracts @ $0.2380 (fractional count). Colton decision
+      pending: nearest-cent + `fill_or_kill`.
+- [ ] **Daily loss cap / circuit breaker** — decide after reconciliation.

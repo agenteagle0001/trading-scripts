@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Executor - combines signals and decides to trade"""
 
-import pickle, requests, re, numpy as np, time, json
+import sys
+import pickle, requests, re, numpy as np, time, json, math, urllib.parse
 from datetime import datetime
 from scipy.stats import norm
 from scipy.optimize import root_scalar
@@ -9,8 +10,14 @@ from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 import base64, uuid
 
-API_KEY = "7c519784-3932-46e6-8547-fa945541304e"
-KEY_PATH = "/home/colton/.openclaw/workspace/secrets/kalshi.pem"
+# Add workspace root so sibling 'trading' package is importable
+sys.path.insert(0, '/home/colton/.openclaw/workspace')
+
+# Centralized secrets (no more hardcoded keys)
+from trading.secret_config import get_kalshi_api_key, get_kalshi_key_path
+
+API_KEY = get_kalshi_api_key()
+KEY_PATH = get_kalshi_key_path()
 MODEL_PATH = "/home/colton/.openclaw/workspace/kalshi/model.pkl"
 MODEL_V2_PATH = "/home/colton/.openclaw/workspace/kalshi/model_v2.pkl"
 TRAINING_LOG = "/home/colton/.openclaw/workspace/kalshi/ml_training_log.json"
@@ -20,6 +27,176 @@ TRADE_LOG = "/home/colton/.openclaw/workspace/kalshi/trade_log.json"
 TARGET_DOLLAR = 4.00  # Fixed position size per trade
 RISK_FREE = 0.05
 IMPLIED_VOL = 0.55
+EXCHANGE_INDEX = 2  # KXBTC15M BTC markets live on the Predictions shard (exchange_index=2)
+                    # Without this field Kalshi defaults to 0 and returns "user_not_found"
+
+# Only positions in this series belong to this trader. The account also holds
+# positions in unrelated Kalshi series (e.g. KXMVECROSSCATEGORY election
+# markets); treating those as "our position" silently blocks every trading cycle.
+BTC_SERIES = "KXBTC"
+
+# ─── API-backed truth (cached) ───────────────────────────────────────────────
+# Kalshi signs the request path WITHOUT the query string; the query string is
+# appended to the URL only. Signing path+query returns 401 INCORRECT_API_KEY_SIGNATURE.
+_FILL_CACHE = {"ts": 0.0, "data": None}
+_BAL_CACHE = {"ts": 0.0, "data": None}
+_SETTLE_CACHE = {"ts": 0.0, "data": None}
+
+
+def _signed_headers(method, path):
+    """Build Kalshi auth headers. `path` must NOT include a query string."""
+    ts = str(int(time.time() * 1000))
+    msg = f"{ts}{method}{path}"
+    with open(KEY_PATH, "rb") as f:
+        pk = serialization.load_pem_private_key(f.read(), password=None)
+    sig = pk.sign(msg.encode(),
+                  padding.PSS(mgf=padding.MGF1(hashes.SHA256()),
+                              salt_length=padding.PSS.DIGEST_LENGTH),
+                  hashes.SHA256())
+    return {
+        "KALSHI-ACCESS-KEY": API_KEY,
+        "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(),
+        "KALSHI-ACCESS-TIMESTAMP": ts,
+        "Content-Type": "application/json",
+    }
+
+
+def get_fills(ttl=300):
+    """All fills for the account (paginated), cached briefly.
+
+    Ground truth for "did this order actually fill?". A GTC order reports
+    fill_count 0.00 at placement and can still fill minutes later, so the
+    placement response alone cannot decide whether a trade happened.
+    """
+    now = time.time()
+    if _FILL_CACHE["data"] is not None and (now - _FILL_CACHE["ts"]) < ttl:
+        return _FILL_CACHE["data"]
+
+    fills = []
+    cursor = ""
+    path = "/trade-api/v2/portfolio/fills"
+    for _ in range(60):
+        url = "https://api.elections.kalshi.com" + path
+        if cursor:
+            url += "?cursor=" + urllib.parse.quote(cursor, safe="")
+        try:
+            r = requests.get(url, headers=_signed_headers("GET", path), timeout=20)
+        except Exception as e:
+            print(f"[WARN] fills fetch failed: {e}")
+            break
+        if r.status_code != 200:
+            print(f"[WARN] fills fetch HTTP {r.status_code}")
+            break
+        data = r.json()
+        batch = data.get("fills", []) or []
+        fills.extend(batch)
+        cursor = data.get("cursor", "") or ""
+        if not batch or not cursor:
+            break
+
+    _FILL_CACHE["ts"] = now
+    _FILL_CACHE["data"] = fills
+    return fills
+
+
+def get_settlements(ttl=300):
+    """All settlements for the account (paginated), cached briefly.
+
+    A settlement is the authoritative realized record for a market: it carries
+    the market result, the cost basis, and the fee actually paid. Deriving P&L
+    from the fills alone misses fees and double-counts duplicate ledger rows.
+    """
+    now = time.time()
+    if _SETTLE_CACHE["data"] is not None and (now - _SETTLE_CACHE["ts"]) < ttl:
+        return _SETTLE_CACHE["data"]
+
+    out = {}
+    cursor = ""
+    path = "/trade-api/v2/portfolio/settlements"
+    for _ in range(60):
+        url = "https://api.elections.kalshi.com" + path
+        if cursor:
+            url += "?cursor=" + urllib.parse.quote(cursor, safe="")
+        try:
+            r = requests.get(url, headers=_signed_headers("GET", path), timeout=20)
+        except Exception as e:
+            print(f"[WARN] settlements fetch failed: {e}")
+            break
+        if r.status_code != 200:
+            print(f"[WARN] settlements fetch HTTP {r.status_code}")
+            break
+        data = r.json()
+        batch = data.get("settlements", []) or []
+        for s_ in batch:
+            rev = float(s_.get("revenue_dollars", s_.get("revenue", 0)) or 0)
+            cost = (float(s_.get("yes_total_cost_dollars", 0) or 0) +
+                    float(s_.get("no_total_cost_dollars", 0) or 0))
+            fee = float(s_.get("fee_cost", 0) or 0)
+            out[s_["ticker"]] = {
+                "result": s_.get("market_result"),
+                "revenue": rev,
+                "cost": cost,
+                "fee": fee,
+                "pnl": rev - cost - fee,
+            }
+        cursor = data.get("cursor", "") or ""
+        if not batch or not cursor:
+            break
+
+    _SETTLE_CACHE["ts"] = now
+    _SETTLE_CACHE["data"] = out
+    return out
+
+
+def filled_order_ids():
+    """Set of order_ids that actually produced at least one fill."""
+    return {f.get("order_id") for f in get_fills() if f.get("order_id")}
+
+
+def get_available_balance(exchange_index=EXCHANGE_INDEX, ttl=60):
+    """Cash available on a given exchange shard.
+
+    Kalshi splits collateral per exchange_index. This trader books on
+    EXCHANGE_INDEX=2 (Predictions shard); funds on another shard are NOT
+    usable and produce "insufficient_balance" at order time.
+    """
+    now = time.time()
+    if _BAL_CACHE["data"] is not None and (now - _BAL_CACHE["ts"]) < ttl:
+        bal = _BAL_CACHE["data"]
+    else:
+        path = "/trade-api/v2/portfolio/balance"
+        try:
+            r = requests.get("https://api.elections.kalshi.com" + path,
+                             headers=_signed_headers("GET", path), timeout=20)
+            bal = r.json() if r.status_code == 200 else None
+        except Exception as e:
+            print(f"[WARN] balance fetch failed: {e}")
+            bal = None
+        _BAL_CACHE["ts"] = now
+        _BAL_CACHE["data"] = bal
+
+    if not bal:
+        return None
+    for b in bal.get("balance_breakdown", []) or []:
+        if int(b.get("exchange_index", -1)) == int(exchange_index):
+            try:
+                return float(b.get("balance", 0))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def compute_count(price, budget=None):
+    """Contracts to buy so that price*count <= budget.
+
+    Floor, never round: round(TARGET/price) can overshoot the risk cap
+    ($4.00 at $0.15 -> 27 contracts -> $4.05). budget defaults to TARGET_DOLLAR
+    and is additionally capped by cash actually available on the trading shard.
+    """
+    if not price or price <= 0:
+        return 0
+    cap = float(TARGET_DOLLAR if budget is None else budget)
+    return max(0, math.floor(cap / price))
 
 # Cache for Kraken candles
 _candle_cache = None
@@ -101,13 +278,91 @@ def get_order_flow_signal():
 def get_realized_vol():
     """Get 24h realized volatility from Kraken"""
     try:
-        r = requests.get("https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=60")
+        r = requests.get("https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=60", timeout=10)
         candles = r.json()['result']['XXBTZUSD']
         closes = [float(c[4]) for c in candles[-25:]]
         returns = np.diff(np.log(closes))
         return np.std(returns) * np.sqrt(24 * 365)
     except:
         return 0.55
+
+def get_kraken_ofi():
+    """Get Kraken order flow imbalance and depth ratio.
+    Returns dict with ofi (-1 to +1), depth_ratio, mid_price, spread_bps.
+    """
+    try:
+        r = requests.get("https://api.kraken.com/0/public/Depth?pair=XBTUSD&count=20", timeout=8)
+        book = r.json()["result"]["XXBTZUSD"]
+        bids = [(float(p), float(q)) for p, q, _ in book["bids"]]
+        asks = [(float(p), float(q)) for p, q, _ in book["asks"]]
+        best_bid, best_bid_q = bids[0]
+        best_ask, best_ask_q = asks[0]
+        mid = (best_bid + best_ask) / 2
+        spread_bps = (best_ask - best_bid) / mid * 10000
+        cum_bid = sum(q for p, q in bids[:10])
+        cum_ask = sum(q for p, q in asks[:10])
+        ofi = (cum_bid - cum_ask) / (cum_bid + cum_ask + 1e-10)
+        depth_ratio = cum_bid / (cum_ask + 1e-10)
+        return {"ofi": ofi, "depth_ratio": depth_ratio, "mid": mid, "spread_bps": spread_bps,
+                "cum_bid": cum_bid, "cum_ask": cum_ask, "best_bid": best_bid, "best_ask": best_ask}
+    except Exception as e:
+        return {"ofi": 0, "depth_ratio": 1.0, "mid": 0, "spread_bps": 0,
+                "cum_bid": 0, "cum_ask": 0, "best_bid": 0, "best_ask": 0}
+
+def get_kalshi_orderbook(ticker):
+    """Get Kalshi contract orderbook - YES/NO ladder and spread.
+    Returns dict with yes_spread, no_spread, yes_depth_ratio, total_yes_depth, total_no_depth.
+    """
+    try:
+        r = requests.get(
+            f"https://api.elections.kalshi.com/trade-api/v2/markets/{ticker}/orderbook",
+            timeout=8
+        )
+        ob = r.json().get("orderbook_fp", {})
+        yes_ladder = ob.get("yes_dollars", [])
+        no_ladder = ob.get("no_dollars", [])
+
+        def parse_ladder(ladder):
+            levels = {}
+            for price_str, qty_str in ladder:
+                try:
+                    price = float(price_str)
+                    qty = float(qty_str)
+                    levels[price] = levels.get(price, 0) + qty
+                except:
+                    pass
+            return levels
+
+        yes_books = parse_ladder(yes_ladder)
+        no_books = parse_ladder(no_ladder)
+
+        yes_prices = sorted(yes_books.keys())
+        no_prices = sorted(no_books.keys())
+
+        yes_bid = yes_prices[0] if yes_prices else 0
+        yes_ask = yes_prices[-1] if len(yes_prices) > 1 else (yes_prices[0] if yes_prices else 0)
+        no_bid = no_prices[0] if no_prices else 0
+        no_ask = no_prices[-1] if len(no_prices) > 1 else (no_prices[0] if no_prices else 0)
+
+        yes_spread = (yes_ask - yes_bid) if yes_ask > yes_bid else 0
+        no_spread = (no_ask - no_bid) if no_ask > no_bid else 0
+
+        total_yes = sum(yes_books.values())
+        total_no = sum(no_books.values())
+        yes_depth_ratio = total_yes / (total_no + 1e-10)
+
+        return {
+            "yes_spread": yes_spread,
+            "no_spread": no_spread,
+            "yes_depth_ratio": yes_depth_ratio,
+            "total_yes_depth": total_yes,
+            "total_no_depth": total_no,
+            "yes_bid": yes_bid,
+            "yes_ask": yes_ask,
+        }
+    except Exception as e:
+        return {"yes_spread": 0, "no_spread": 0, "yes_depth_ratio": 1.0,
+                "total_yes_depth": 0, "total_no_depth": 0, "yes_bid": 0, "yes_ask": 0}
 
 def compute_implied_vol(S, K, T, market_prob, r=RISK_FREE, guess=0.5):
     """Calculate IV from market price"""
@@ -172,14 +427,48 @@ def get_all_signals():
     except:
         use_v2 = False
     
-    # Get BTC data
-    btc = requests.get("https://api.kraken.com/0/public/Ticker?pair=XXBTZUSD").json()
-    btc_price = float(btc['result']['XXBTZUSD']['c'][0])
+    # Get BTC data with retry
+    btc_price = None
+    for attempt in range(3):
+        try:
+            btc = requests.get(
+                "https://api.kraken.com/0/public/Ticker?pair=XXBTZUSD",
+                timeout=10
+            ).json()
+            btc_price = float(btc['result']['XXBTZUSD']['c'][0])
+            break
+        except Exception as e:
+            print(f"[WARN] BTC fetch attempt {attempt+1} failed: {e}")
+            if attempt < 2:
+                time.sleep(2)
+            else:
+                # Fallback: use last known price or skip
+                print("[ERROR] All BTC fetch attempts failed, using fallback")
+                btc_price = 70000  # rough fallback
     
-    # Get current market
-    markets = requests.get("https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=open", 
-                         headers={"apikey": API_KEY}).json()['markets']
-    market = markets[0]
+    # Get current market with retry and empty-list guard
+    market = None
+    for attempt in range(3):
+        try:
+            resp = requests.get(
+                "https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=open",
+                headers={"apikey": API_KEY},
+                timeout=15
+            )
+            data = resp.json()
+            markets = data.get('markets', [])
+            if markets:
+                market = markets[0]
+                break
+            else:
+                print(f"[WARN] Kalshi returned empty markets list (attempt {attempt+1}/3)")
+        except Exception as e:
+            print(f"[WARN] Kalshi market fetch attempt {attempt+1} failed: {e}")
+        if attempt < 2:
+            time.sleep(3)
+    
+    if market is None:
+        raise RuntimeError("Could not fetch active Kalshi market after 3 attempts")
     ticker = market['ticker']
     strike = float(market.get('floor_strike', btc_price))
     
@@ -218,13 +507,31 @@ def get_all_signals():
     except:
         pred_v1, conf_v1 = 1, 0.5
     
-    # V2 model prediction (momentum-based)
+    # Get orderbook signals (for ML training enrichment — not yet in model)
+    kraken_ofi = get_kraken_ofi()
+    kalshi_ob = get_kalshi_orderbook(ticker)
+
+    # V2/V4 model prediction
+    # V4 features (Jul 26 2026): fair, kalshi_prob, log_odds_kalshi, mom15, mom45, tte, kraken_ofi, kalshi_yes_spread, kalshi_yes_depth_ratio
+    # V4 learns price-dependent outcomes end-to-end — no longer blind to entry price
     ml_direction_v2 = None
     ml_confidence_v2 = None
     if use_v2:
         try:
-            X_v2 = scaler_v2.transform([[fair_prob, kalshi_prob, momentum["momentum_15min"], momentum["momentum_45min"],
-                                        tte_minutes / 120.0]])
+            # Feature order must match retrain_from_log.py V4
+            p = max(0.001, min(0.999, kalshi_prob))
+            log_odds_kalshi = np.log(p / (1.0 - p))
+            X_v2 = scaler_v2.transform([[
+                fair_prob,
+                kalshi_prob,
+                log_odds_kalshi,
+                momentum["momentum_15min"],
+                momentum["momentum_45min"],
+                tte_minutes / 120.0,
+                kraken_ofi["ofi"],
+                kalshi_ob["yes_spread"],
+                kalshi_ob["yes_depth_ratio"],
+            ]])
             pred_v2 = model_v2.predict(X_v2)[0]
             conf_v2 = model_v2.predict_proba(X_v2)[0][1]
             ml_direction_v2 = "YES" if pred_v2 == 1 else "NO"
@@ -233,8 +540,8 @@ def get_all_signals():
             print(f"V2 model error: {e}")
             ml_direction_v2 = None
             ml_confidence_v2 = None
-    
-    # Log signal data for training
+
+    # Log signal data for training (including orderbook features for future ML enrichment)
     log_signal({
         "ticker": ticker,
         "btc_price": btc_price,
@@ -251,6 +558,12 @@ def get_all_signals():
         "ml_direction_v2": ml_direction_v2,
         "ml_confidence_v2": ml_confidence_v2,
         "tte_minutes": tte_minutes,
+        # Orderbook features (logged for future model retrain, not yet used in V2)
+        "kraken_ofi": kraken_ofi["ofi"],
+        "kraken_depth_ratio": kraken_ofi["depth_ratio"],
+        "kraken_spread_bps": kraken_ofi["spread_bps"],
+        "kalshi_yes_spread": kalshi_ob["yes_spread"],
+        "kalshi_yes_depth_ratio": kalshi_ob["yes_depth_ratio"],
     })
     
     return {
@@ -268,6 +581,11 @@ def get_all_signals():
         'ml_confidence': conf_v1,
         'ml_direction_v2': ml_direction_v2,
         'ml_confidence_v2': ml_confidence_v2,
+        # Orderbook fields in return for live_trader logging
+        'kraken_ofi': kraken_ofi["ofi"],
+        'kraken_depth_ratio': kraken_ofi["depth_ratio"],
+        'kalshi_yes_spread': kalshi_ob["yes_spread"],
+        'kalshi_yes_depth_ratio': kalshi_ob["yes_depth_ratio"],
     }
 
 def get_ml_signal_v2(signals):
@@ -275,58 +593,35 @@ def get_ml_signal_v2(signals):
     if signals['ml_direction_v2'] is None:
         return None, 0
     
-    # Strategy: 
-    # - YES when fair_prob >= 0.55 AND momentum_45min > 0
-    # - NO when fair_prob < 0.45 AND momentum_45min < 0
+    # Updated May 2026 (Option A + 10% mispricing floor, no V1 checks)
+    # - Direction from fair_prob
+    # - Require >= 10% mispricing
+    # - Momentum is soft (high conf >=68% can override weak momentum)
     fair = signals['fair']
     mom45 = signals['momentum_45min']
     conf = signals['ml_confidence_v2']
+    mis = abs(signals.get('mispricing', 0.0))
     
-    if fair >= 0.55 and mom45 > 0:
-        return "YES", conf
-    elif fair < 0.45 and mom45 < 0:
-        return "NO", conf
+    if fair >= 0.55:
+        direction = "YES"
+    elif fair < 0.45:
+        direction = "NO"
     else:
-        return None, conf  # No signal
+        return None, conf  # neutral zone
+    
+    if mis < 0.10:
+        return None, conf  # mispricing floor
+    
+    has_good_momentum = (direction == "YES" and mom45 > 0) or (direction == "NO" and mom45 < 0)
+    
+    if has_good_momentum or conf >= 0.68:
+        return direction, conf
+    else:
+        return None, conf  # no trade
 
-def should_trade(signals, state):
-    """Determine if we should trade based on signals"""
-    # Check if we already have a position
-    position = get_position()
-    if position and position.get("ticker") == signals['ticker']:
-        return None, "Already in position"
-    
-    # Get V2 signal
-    ml_direction, ml_confidence = get_ml_signal_v2(signals)
-    
-    if ml_direction is None:
-        return None, "No V2 signal"
-    
-    # Also check V1 + mispricing for confirmation
-    ml_signal = signals['ml_confidence'] > 0.90
-    mispricing_signal = abs(signals['mispricing']) > 0.25
-    price_ok = signals['kalshi'] > 0.50
-    
-    order_flow = get_order_flow_signal()
-    
-    # V2 says YES
-    if ml_direction == "YES":
-        if ml_signal and mispricing_signal and price_ok and order_flow in ["BULLISH", "NEUTRAL"]:
-            return "YES", f"V2 YES {ml_confidence:.0%} + V1 confirm"
-        elif price_ok and signals['momentum_15min'] > 0:
-            # V2-only trade with momentum filter
-            return "YES", f"V2 YES {ml_confidence:.0%} (momentum filter)"
-        return None, "V2 YES but filters failed"
-    
-    # V2 says NO
-    elif ml_direction == "NO":
-        if ml_signal and mispricing_signal and price_ok and order_flow in ["BEARISH", "NEUTRAL"]:
-            return "NO", f"V2 NO {ml_confidence:.0%} + V1 confirm"
-        return None, "V2 NO but filters failed"
-    
-    return None, "No signal"
-
-# ===== Legacy functions for compatibility =====
+# should_trade() was removed May 2026 — it was obsolete and contained old V1 + 25% mispricing logic.
+# All production decisions now go through get_ml_signal_v2() + the simple price band in live_trader.py.
+# The __main__ block below uses the current rules for manual diagnostics.=
 
 def load_state():
     try:
@@ -369,25 +664,25 @@ def save_state(state):
         json.dump(state, f)
 
 def get_position():
-    """Check current position from Kalshi API"""
+    """Check current position from Kalshi API.
+
+    Only positions in this trader's series (KXBTC*) count. The account also
+    holds positions in unrelated Kalshi series (e.g. KXMVECROSSCATEGORY election
+    markets). Treating one of those as "our position" makes live_trader skip
+    every trading cycle forever, silently.
+    """
     try:
-        ts = str(int(time.time() * 1000))
         path = "/trade-api/v2/portfolio/positions"
-        msg = f"{ts}GET{path}"
-        
-        with open(KEY_PATH, "rb") as f:
-            pk = serialization.load_pem_private_key(f.read(), password=None)
-        sig = pk.sign(msg.encode(), padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH), hashes.SHA256())
-        
-        h = {"KALSHI-ACCESS-KEY": API_KEY, "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(), 
-             "KALSHI-ACCESS-TIMESTAMP": ts, "Content-Type": "application/json"}
-        
-        r = requests.get("https://api.elections.kalshi.com" + path, headers=h)
+        r = requests.get("https://api.elections.kalshi.com" + path,
+                         headers=_signed_headers("GET", path), timeout=20)
         if r.status_code == 200:
             data = r.json()
             for pos in data.get("market_positions", []):
                 if float(pos.get("position_fp", 0)) > 0:
-                    return {"ticker": pos["ticker"], "size": float(pos["position_fp"])}
+                    ticker = pos.get("ticker", "")
+                    if not ticker.startswith(BTC_SERIES):
+                        continue
+                    return {"ticker": ticker, "size": float(pos["position_fp"])}
     except Exception as e:
         print(f"Position check error: {e}")
     return None
@@ -406,7 +701,8 @@ def check_orders_in_market(ticker):
         h = {"KALSHI-ACCESS-KEY": API_KEY, "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(), 
              "KALSHI-ACCESS-TIMESTAMP": ts, "Content-Type": "application/json"}
         
-        r = requests.get("https://api.elections.kalshi.com" + path, headers=h)
+        r = requests.get("https://api.elections.kalshi.com" + path,
+                         headers=_signed_headers("GET", path), timeout=20)
         if r.status_code == 200:
             orders = r.json().get("orders", [])
             for o in orders:
@@ -417,8 +713,16 @@ def check_orders_in_market(ticker):
     return False
 
 def execute_trade(ticker, direction, price):
+    """Execute a trade using the V2 order endpoint.
+    
+    V2 format:
+    - side: 'bid' = YES (btc up), 'ask' = NO (btc down)
+    - count and price as string types (fixed-point format)
+    - time_in_force + self_trade_prevention_type are required fields
+    - Endpoint: /portfolio/events/orders (V2 only)
+    """
     ts = str(int(time.time() * 1000))
-    path = "/trade-api/v2/portfolio/orders"
+    path = "/trade-api/v2/portfolio/events/orders"
     msg = f"{ts}POST{path}"
     
     with open(KEY_PATH, "rb") as f:
@@ -427,24 +731,58 @@ def execute_trade(ticker, direction, price):
     
     h = {"KALSHI-ACCESS-KEY": API_KEY, "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(), 
          "KALSHI-ACCESS-TIMESTAMP": ts, "Content-Type": "application/json"}
-    count = max(1, round(TARGET_DOLLAR / price))
-    data = {"ticker": ticker, "action": "buy" if direction == "yes" else "sell", 
-            "side": direction, "count": count, "type": "limit", f"{direction}_price": min(99, max(1, int(price * 100) + 1)), 
-            "client_order_id": str(uuid.uuid4())}
     
-    r = requests.post("https://api.elections.kalshi.com" + path, headers=h, json=data)
+    # Size against the risk cap AND the cash actually available on the shard.
+    # round() could overshoot the cap; using the shard balance avoids the
+    # "insufficient_balance" rejections that silently killed trading.
+    budget = TARGET_DOLLAR
+    avail = get_available_balance()
+    if avail is not None:
+        budget = min(budget, avail)
+    count = compute_count(price, budget)
+    if count < 1:
+        print(f"[SKIP] no trading budget: need >= ${price:.3f}, available ${avail}")
+        return 400, json.dumps({"error": {"code": "insufficient_balance",
+                                           "message": f"available ${avail}"}}), 0
+    # V2 format: side is 'bid'/'ask' (not 'yes'/'no'), count/price are strings
+    side = "bid" if direction == "yes" else "ask"
+    data = {
+        "ticker": ticker,
+        "side": side,
+        "count": str(count),
+        "price": f"{price:.2f}",
+        "time_in_force": "good_till_canceled",
+        "self_trade_prevention_type": "taker_at_cross",
+        "exchange_index": EXCHANGE_INDEX,
+        "client_order_id": str(uuid.uuid4())
+    }
+    
+    r = requests.post("https://api.elections.kalshi.com" + path, headers=h, json=data, timeout=10)
     return r.status_code, r.text, count
 
 if __name__ == "__main__":
+    # Manual diagnostic run (uses current May 2026 rules)
     signals = get_all_signals()
     state = load_state()
-    
-    print(f"\n=== Signals ===")
-    print(f"Ticker: {signals['ticker']} (last: {state.get('last_market')})")
-    print(f"Fair: {signals['fair']:.1%}, Kalshi: {signals['kalshi']:.1%}, Mis: {signals['mispricing']:+.1%}")
-    print(f"V1 ML: {signals['ml_direction']} {signals['ml_confidence']:.0%}")
-    print(f"V2 ML: {signals['ml_direction_v2']} {signals['ml_confidence_v2']:.0%}" if signals['ml_direction_v2'] else "V2 ML: N/A")
-    print(f"Momentum: 15min={signals['momentum_15min']:+.3f}, 45min={signals['momentum_45min']:+.3f}, BTC_dir={signals['btc_direction']}")
-    
-    direction, reason = should_trade(signals, state)
-    print(f"Decision: {direction} ({reason})")
+
+    print(f"\n=== Signals (current rules) ===")
+    print(f"Ticker: {signals['ticker']}")
+    print(f"Fair: {signals['fair']:.1%} | Kalshi: {signals['kalshi']:.1%} | Mispricing: {signals['mispricing']:+.1%}")
+    print(f"V2: {signals.get('ml_direction_v2')} {signals.get('ml_confidence_v2', 0):.0%}")
+    print(f"Momentum: 15m={signals['momentum_15min']:+.3f}, 45m={signals['momentum_45min']:+.3f}")
+
+    ml_dir, ml_conf = get_ml_signal_v2(signals)
+    price_ok = 0.50 < signals['kalshi'] < 0.70
+
+    if ml_dir is None:
+        decision = "NO TRADE"
+        reason = "V2 gate returned no signal"
+    elif not price_ok:
+        decision = "NO TRADE"
+        reason = f"Price {signals['kalshi']:.3f} outside 50-70¢ band"
+    else:
+        decision = ml_dir
+        reason = f"V2 {ml_conf:.0%} + price OK"
+
+    print(f"\nDecision: {decision} ({reason})")
+    print(f"Position check: {get_position()}")
