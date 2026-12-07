@@ -296,6 +296,25 @@ believing any strategy edge claim.
 - `round(TARGET/price)` overshot the $4.00 risk cap on 38 price points ($0.88 -> 5 contracts =
   $4.40). Use floor division so `price * count <= cap` always holds.
 
+### A division guard can turn a divide-by-zero into a poisoned feature (2026-12-06) <!-- project: github.com/agenteagle0001/trading-scripts -->
+`yes_depth_ratio = total_yes / (total_no + 1e-10)` looked safe but produced values up to
+**1.8e16** on a one-sided book — the epsilon prevented ZeroDivisionError and made the ratio
+explode instead. It is V4 feature #8, so the trained scaler came out `mean=2.29e14,
+scale_=1.83e15`, and a one-sided book at inference scaled to ~9.7: far outside the fitted
+distribution, enough to flip a prediction. **An epsilon guard does not bound a ratio — bound
+the result.** Fix: `safe_ratio()` clipped to [0,100] in `executor.py`, plus a clip in
+`retrain_from_log.py` so history re-fits clean. Lesson: after any feature-scale change,
+check the *trained scaler's* `scale_` per feature — a single outlier feature shows up as a
+scale many orders of magnitude off its neighbours.
+
+### Distinguish "never filled" from "wrong label" before touching training data (2026-12-06) <!-- project: github.com/agenteagle0001/trading-scripts -->
+`retrain_from_log.py` trains on ALL resolved *signal* entries, not just traded ones, and the
+label is the market outcome. 48 training entries sit on tickers that never filled — but those
+are untraded signals with correct market outcomes, so they are legitimate training data, NOT
+contamination. Verified against settlements: 89 verifiable entries, **0 mismatches**. The
+ledger bug (P&L assigned to unfilled orders) was real; the training labels were fine. Fixing
+one does not mean fixing the other — check each against its own ground truth.
+
 ### Cache usage: the plan was never the problem (2026-12-06)
 Measured from the agent SQLite (`transcript_events.event_json` -> `message.usage`):
 22,572 turns, input 248.4M, output 2.59M, **cacheRead 524.8M**, cacheWrite 40.4M,
