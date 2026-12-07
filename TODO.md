@@ -480,3 +480,18 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
       Live fills show 3.98 contracts @ $0.2380 (fractional count). Colton decision
       pending: nearest-cent + `fill_or_kill`.
 - [ ] **Daily loss cap / circuit breaker** — decide after reconciliation.
+- [x] **Depth-ratio garbage poisoned the ML scaler** (2026-12-06, found while relaying a
+      cron-tick log). `yes_depth_ratio = total_yes / (total_no + 1e-10)` produced values up to
+      **1.8e16** on a one-sided book (the `+1e-10` guard avoided ZeroDivisionError but made
+      the ratio explode). This is V4 feature #8, so the *trained* scaler for it was
+      `mean=2.29e14, scale_=1.83e15` — at inference a one-sided book scaled to ~9.7 and could
+      flip a prediction. 259 of the last 20,000 log lines carried a garbage ratio.
+      Fix: `safe_ratio()` in `executor.py` (both the Kraken OFI and Kalshi depth ratios,
+      bounded to [0,100]) + clip `kdepth` in `retrain_from_log.py` so history is re-fitted
+      clean. **The Monday 00:00 retrain will now fit a sane scaler (std 2.07e15 -> 14.46).**
+      Verified: retrain data path loads 137 samples, all finite, no model write / no git push.
+- [ ] **Retrain label semantics** — `retrain_from_log.py` trains on ALL resolved *signal*
+      entries, not just traded ones, and the label is the market outcome (`result == "yes"`).
+      Verified against settlements: 89 verifiable entries, **0 mismatches**. The 48 entries on
+      never-filled tickers are untraded signals with correct market outcomes — legitimate
+      training data, NOT contamination. No change needed.

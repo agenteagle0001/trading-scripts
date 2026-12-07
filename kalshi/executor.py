@@ -148,6 +148,30 @@ def get_settlements(ttl=300):
     return out
 
 
+def fills_observable_since():
+    """Oldest fill timestamp the API still returns, or None if no fills.
+
+    Kalshi's fills/settlements endpoints serve only a recent retention window
+    and IGNORE from_ts/to_ts (every window returns the same newest records).
+    So "no fill evidence" only means "never filled" for trades at or after
+    this boundary. Older trades are unverifiable, not unfilled.
+    """
+    fills = get_fills()
+    if not fills:
+        return None
+    return min(f.get("created_time") or "" for f in fills)
+
+
+def is_observable(timestamp_str):
+    """True when a trade at this time falls inside the API's observable window."""
+    since = fills_observable_since()
+    if not since:
+        return True
+    if not timestamp_str:
+        return True
+    return str(timestamp_str) >= since
+
+
 def filled_order_ids():
     """Set of order_ids that actually produced at least one fill."""
     return {f.get("order_id") for f in get_fills() if f.get("order_id")}
@@ -302,7 +326,7 @@ def get_kraken_ofi():
         cum_bid = sum(q for p, q in bids[:10])
         cum_ask = sum(q for p, q in asks[:10])
         ofi = (cum_bid - cum_ask) / (cum_bid + cum_ask + 1e-10)
-        depth_ratio = cum_bid / (cum_ask + 1e-10)
+        depth_ratio = safe_ratio(cum_bid, cum_ask)
         return {"ofi": ofi, "depth_ratio": depth_ratio, "mid": mid, "spread_bps": spread_bps,
                 "cum_bid": cum_bid, "cum_ask": cum_ask, "best_bid": best_bid, "best_ask": best_ask}
     except Exception as e:
@@ -349,7 +373,7 @@ def get_kalshi_orderbook(ticker):
 
         total_yes = sum(yes_books.values())
         total_no = sum(no_books.values())
-        yes_depth_ratio = total_yes / (total_no + 1e-10)
+        yes_depth_ratio = safe_ratio(total_yes, total_no)
 
         return {
             "yes_spread": yes_spread,
@@ -662,6 +686,26 @@ def check_stop_loss(signals, state, minutes_left=15):
 def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f)
+
+def safe_ratio(num, den, cap=100.0, default=1.0):
+    """Bounded ratio used for order-book depth features.
+
+    A one-sided book has den == 0. The old `num / (den + 1e-10)` guard avoided
+    a ZeroDivisionError but produced values like 1.8e16, and that garbage went
+    straight into the V4 feature vector and the training scaler. Bound it here.
+    """
+    try:
+        num = float(num)
+        den = float(den)
+    except (TypeError, ValueError):
+        return default
+    if den <= 0:
+        return cap if num > 0 else default
+    r = num / den
+    if not math.isfinite(r):
+        return default
+    return max(0.0, min(cap, r))
+
 
 def get_position():
     """Check current position from Kalshi API.
