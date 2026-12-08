@@ -495,6 +495,10 @@ def get_all_signals():
         raise RuntimeError("Could not fetch active Kalshi market after 3 attempts")
     ticker = market['ticker']
     strike = float(market.get('floor_strike', btc_price))
+    # The market's own valid price grid. Source of truth for order prices;
+    # off-grid prices are rejected by the exchange.
+    price_ranges = market.get('price_ranges') or []
+    price_level_structure = market.get('price_level_structure')
     
     # Parse time to expiry from ticker (format: KXBTC15M-YYMMDDHHMM-TYPE)
     tte_minutes = 15  # default 15-min contracts
@@ -610,6 +614,13 @@ def get_all_signals():
         'kraken_depth_ratio': kraken_ofi["depth_ratio"],
         'kalshi_yes_spread': kalshi_ob["yes_spread"],
         'kalshi_yes_depth_ratio': kalshi_ob["yes_depth_ratio"],
+        'price_ranges': price_ranges,
+        'price_level_structure': price_level_structure,
+        # Market's own YES-side bid/ask. The V2 order endpoint quotes
+        # everything from the YES side, so these are what a crossing
+        # (immediate) order must be priced at.
+        'yes_bid': yes_bid,
+        'yes_ask': yes_ask,
     }
 
 def get_ml_signal_v2(signals):
@@ -707,6 +718,74 @@ def safe_ratio(num, den, cap=100.0, default=1.0):
     return max(0.0, min(cap, r))
 
 
+def snap_to_grid(price, price_ranges):
+    """Snap a price to the nearest valid level on the market's own grid.
+
+    Kalshi REJECTS off-grid prices outright. `price_ranges` from the market
+    object is the source of truth for what is valid -- do not hardcode a
+    decimal count. Each band is {start, end, step} in fixed-point dollars.
+
+    Note the grid is tapered on these markets (`tapered_deci_cent`):
+    $0.001 steps below $0.10 and above $0.90, $0.01 in between. The trader
+    only enters in $0.50-$0.90, which is entirely the one-cent band, but
+    reading the grid dynamically stays correct if that ever changes.
+    """
+    if price is None:
+        return None
+    try:
+        price = float(price)
+    except (TypeError, ValueError):
+        return None
+    if not price_ranges:
+        # No grid available: fall back to whole cents, which are valid in
+        # every documented price-level structure.
+        return round(price, 2)
+
+    best = None
+    for band in price_ranges:
+        try:
+            start = float(band["start"])
+            end = float(band["end"])
+            step = float(band["step"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if step <= 0:
+            continue
+        if start - 1e-9 <= price <= end + 1e-9:
+            n = round((price - start) / step)
+            snapped = start + n * step
+            snapped = min(max(snapped, start), end)
+            # Keep the candidate inside the band we matched.
+            return round(snapped, 6)
+        # Track the nearest band for out-of-range prices.
+        if best is None or abs(price - start) < abs(price - best[0]):
+            best = (start, end, step)
+
+    if best is not None:
+        start, end, step = best
+        snapped = start + round((price - start) / step) * step
+        snapped = min(max(snapped, start), end)
+        return round(snapped, 6)
+    return round(price, 2)
+
+
+def is_on_grid(price, price_ranges, tol=1e-6):
+    """True if `price` is a valid quote level on the market's grid."""
+    if price_ranges:
+        for band in price_ranges:
+            try:
+                start = float(band["start"]); end = float(band["end"]); step = float(band["step"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if step <= 0:
+                continue
+            if start - tol <= price <= end + tol:
+                n = round((price - start) / step)
+                return abs((start + n * step) - price) <= tol
+        return False
+    return abs(price - round(price, 2)) <= tol
+
+
 def get_position():
     """Check current position from Kalshi API.
 
@@ -756,9 +835,74 @@ def check_orders_in_market(ticker):
         print(f"Order check error: {e}")
     return False
 
-def execute_trade(ticker, direction, price):
+def build_order_payload(ticker, direction, price, price_ranges=None,
+                        yes_bid=None, yes_ask=None):
+    """Build the V2 order payload WITHOUT sending it (so it is testable).
+
+    Two things were wrong before:
+
+    1. PRICE GRID. The old code sent f"{price:.2f}" -- a 2-decimal price
+       rounded from the market's mid. On a tapered_deci_cent market the grid
+       is $0.001 below $0.10 and above $0.90 and $0.01 in between, and
+       Kalshi REJECTS off-grid prices. The price is now snapped to the
+       market's own `price_ranges` grid.
+
+    2. CROSSING vs RESTING. `fill_or_kill` only fills if the order crosses
+       the book immediately. A bid priced at the mid does NOT cross, so FOK
+       would cancel it every time. To buy YES immediately the order must be
+       priced at the YES ask; to sell YES (== buy NO) it must be priced at
+       the YES bid. The V2 endpoint quotes everything from the YES side.
+
+    Returns (payload, count, exec_price) or (None, 0, price) if unfillable.
+    """
+    # Size against the risk cap AND the cash actually available on the shard.
+    # floor() (not round) so price*count never exceeds the cap.
+    budget = TARGET_DOLLAR
+    avail = get_available_balance()
+    if avail is not None:
+        budget = min(budget, avail)
+
+    snapped = snap_to_grid(price, price_ranges)
+    count = compute_count(snapped, budget)
+    if count < 1:
+        return None, 0, snapped
+
+    # Price to CROSS: ask for a YES buy, bid for a YES sell (== NO buy).
+    # Without this, fill_or_kill cancels every order.
+    exec_price = snapped
+    if direction == "yes" and yes_ask:
+        exec_price = snap_to_grid(yes_ask, price_ranges)
+    elif direction == "no" and yes_bid:
+        exec_price = snap_to_grid(yes_bid, price_ranges)
+    if exec_price is None:
+        exec_price = snapped
+
+    # Recompute size against the price we will actually pay.
+    count = compute_count(exec_price, budget)
+    if count < 1:
+        return None, 0, exec_price
+
+    side = "bid" if direction == "yes" else "ask"
+    payload = {
+        "ticker": ticker,
+        "side": side,
+        "count": f"{count:.2f}",
+        # 4 decimals: the grid can be $0.001, and 2dp would round off-grid.
+        "price": f"{exec_price:.4f}",
+        # Fill now or die now. Prevents the 660 dead resting GTC orders that
+        # stacked up on markets that had already rolled over.
+        "time_in_force": "fill_or_kill",
+        "self_trade_prevention_type": "taker_at_cross",
+        "exchange_index": EXCHANGE_INDEX,
+        "client_order_id": str(uuid.uuid4())
+    }
+    return payload, count, exec_price
+
+
+def execute_trade(ticker, direction, price, price_ranges=None,
+                   yes_bid=None, yes_ask=None, payload=None):
     """Execute a trade using the V2 order endpoint.
-    
+
     V2 format:
     - side: 'bid' = YES (btc up), 'ask' = NO (btc down)
     - count and price as string types (fixed-point format)
@@ -776,32 +920,19 @@ def execute_trade(ticker, direction, price):
     h = {"KALSHI-ACCESS-KEY": API_KEY, "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(), 
          "KALSHI-ACCESS-TIMESTAMP": ts, "Content-Type": "application/json"}
     
-    # Size against the risk cap AND the cash actually available on the shard.
-    # round() could overshoot the cap; using the shard balance avoids the
-    # "insufficient_balance" rejections that silently killed trading.
-    budget = TARGET_DOLLAR
-    avail = get_available_balance()
-    if avail is not None:
-        budget = min(budget, avail)
-    count = compute_count(price, budget)
-    if count < 1:
-        print(f"[SKIP] no trading budget: need >= ${price:.3f}, available ${avail}")
+    if payload is None:
+        payload, count, exec_price = build_order_payload(
+            ticker, direction, price, price_ranges, yes_bid, yes_ask)
+    else:
+        count = int(float(payload["count"]))
+        exec_price = float(payload["price"])
+    if payload is None:
+        avail = get_available_balance()
+        print(f"[SKIP] no trading budget: need >= ${exec_price:.3f}, available ${avail}")
         return 400, json.dumps({"error": {"code": "insufficient_balance",
                                            "message": f"available ${avail}"}}), 0
-    # V2 format: side is 'bid'/'ask' (not 'yes'/'no'), count/price are strings
-    side = "bid" if direction == "yes" else "ask"
-    data = {
-        "ticker": ticker,
-        "side": side,
-        "count": str(count),
-        "price": f"{price:.2f}",
-        "time_in_force": "good_till_canceled",
-        "self_trade_prevention_type": "taker_at_cross",
-        "exchange_index": EXCHANGE_INDEX,
-        "client_order_id": str(uuid.uuid4())
-    }
     
-    r = requests.post("https://api.elections.kalshi.com" + path, headers=h, json=data, timeout=10)
+    r = requests.post("https://api.elections.kalshi.com" + path, headers=h, json=payload, timeout=10)
     return r.status_code, r.text, count
 
 if __name__ == "__main__":

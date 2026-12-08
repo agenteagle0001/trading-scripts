@@ -10,7 +10,7 @@ from executor import (
     get_all_signals, get_ml_signal_v2, get_order_flow_signal,
     execute_trade, get_position, load_state, save_state, log_signal,
     get_fills, filled_order_ids, get_available_balance, compute_count,
-    get_settlements,
+    get_settlements, build_order_payload,
     TARGET_DOLLAR
 )
 import json, re
@@ -498,20 +498,31 @@ def main():
     if not trade or direction is None:
         return
 
-    # Compute contract count using MAX_LOSS_PER_TRADE
+    # Build the order payload ONCE and use it for both the display and the
+    # order. The old code computed count for the display with round() against
+    # the $4.00 target, then execute_trade recomputed it with floor() against
+    # the shard balance -- so the log showed more contracts than were sent.
     price = signals['kalshi']
-    count = compute_contract_count(price)
-    max_loss_actual = price * count
-    win_potential = (1.0 - price) * count
+    payload, count, exec_price = build_order_payload(
+        signals['ticker'], direction, price,
+        signals.get('price_ranges'), signals.get('yes_bid'), signals.get('yes_ask'))
+    if payload is None:
+        print(f"[SKIP] cannot size a trade at ${price:.3f} within the available budget")
+        return
+    max_loss_actual = exec_price * count
+    win_potential = (1.0 - exec_price) * count
 
     print(f"=== TRADE SIGNAL ===")
-    print(f"Direction: {direction.upper()} | Price: ${price:.3f}")
+    print(f"Direction: {direction.upper()} | Signal mid ${price:.3f} -> order ${exec_price:.4f}")
     print(f"Contracts: {count} | Max loss: ${max_loss_actual:.2f} | Win potential: ${win_potential:.2f}")
     print(f"Confidence: {ml_confidence:.0%} | Fair: {signals['fair']:.1%}")
 
     # Execute
-    status, resp, count = execute_trade(signals['ticker'], direction, price)
-    position_cost = price * count
+    status, resp, count = execute_trade(signals['ticker'], direction, price,
+                                       signals.get('price_ranges'),
+                                       signals.get('yes_bid'), signals.get('yes_ask'),
+                                       payload=payload)
+    position_cost = exec_price * count
 
     print(f"Status: {status}")
     print(f"Cost: {count} @ ${price:.3f} = ${position_cost:.2f}")
@@ -525,7 +536,10 @@ def main():
             "timestamp": datetime.now().isoformat(),
             "ticker": signals['ticker'],
             "direction": ml_direction,
-            "entry_price": price,
+            # entry_price is the price we actually paid (crossing price),
+            # not the mid the signal was computed from.
+            "entry_price": exec_price,
+            "signal_mid": price,
             "count": count,
             "position_cost": position_cost,
             "max_loss": max_loss_actual,
