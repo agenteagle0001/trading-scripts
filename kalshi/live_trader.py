@@ -93,6 +93,52 @@ def price_aware_mispricing_bar(price):
     return max(0.20, 0.20 / price)
 
 PRICE_FLOOR = 0.50           # Hard floor: no entries below this price
+
+# ─── Daily Loss Cap (2026-12-08) ─────────────────────────────────────────────
+# Max realized loss for one Chicago day. Once the day's P&L (plus worst-case
+# exposure on trades still settling) reaches this, no NEW entries that day.
+#
+# Backtest on the reconciled ledger (198 realized trades, 35 days):
+#   uncapped   total -$67.67   maxDD -$76.74
+#   cap $6     total -$44.13   maxDD -$53.21   <-- best on both
+#   cap $4     total -$44.83   maxDD -$53.90
+#   cap $8     total -$54.02   maxDD -$63.10
+# The old TODO note ("probably skip") was computed against the phantom ledger
+# that claimed +$144.66; on real settled data the cap helps on BOTH measures.
+# $6 is chosen over $4: nearly the same edge, 15 fewer trades skipped.
+DAILY_LOSS_CAP = 6.00
+
+
+def daily_pnl_state():
+    """Today's (Chicago) realized P&L and worst-case pending exposure.
+
+    Ledger timestamps are naive system-local, and the container's local time is
+    America/Chicago, so the leading date string IS the CT trading day. No
+    timezone conversion is applied -- converting these would shift every
+    trade across the day boundary (see the log-timestamp-timezone lesson).
+    """
+    log = load_log()
+    today = datetime.now(ZoneInfo("America/Chicago")).strftime("%Y-%m-%d")
+    realized = 0.0
+    pending = 0.0
+    for t in log["trades"]:
+        if not str(t.get("timestamp", "")).startswith(today):
+            continue
+        pnl = t.get("pnl")
+        if pnl is not None:
+            realized += float(pnl)
+        elif t.get("filled"):
+            # Filled but not settled yet: assume the worst case, it is money
+            # already committed.
+            pending += float(t.get("position_cost") or t.get("max_loss") or 0.0)
+    return realized, pending
+
+
+def daily_loss_cap_hit():
+    """True when today's loss has reached the cap. Returns (hit, realized, pending)."""
+    realized, pending = daily_pnl_state()
+    worst_case = realized - pending
+    return worst_case <= -DAILY_LOSS_CAP, realized, pending
 # ─────────────────────────────────────────────────────────────────────────────
 
 def load_history():
@@ -448,6 +494,13 @@ def main():
 
     resolve_trades()
     check_market_resolutions()
+
+    # ── Daily loss cap ──────────────────────────────────────────────────────
+    hit, realized, pending = daily_loss_cap_hit()
+    if hit:
+        print(f"[CAP] Daily loss cap hit: realized ${realized:+.2f}, pending ${pending:.2f} "
+              f"-> no new entries today (cap -${DAILY_LOSS_CAP:.2f})")
+        return
 
     # Check for stale position cleanup
     position = get_position()
