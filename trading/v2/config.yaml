@@ -68,6 +68,12 @@ risk:
   drawdown_pause_pct: 0.10
   rolling_window: 20
   drawdown_min_trades: 10
+  # Daily loss cap (fix 4, 2026-12-11). Percentage of EQUITY, not buying
+  # power: buying power on this account is 4x cash, so a cap taken against
+  # it would be ~$1,680 instead of ~$485.
+  max_daily_loss_pct: 0.0        # global fallback (0 = off)
+  daily_loss_caps:
+    rsi_stock: 0.02              # ~$485/day on $24.3k equity
 
 # Option liquidity filter (skip illiquid contracts)
 option_liquidity:
@@ -89,6 +95,12 @@ strategies:
       trail_pct: 0.04             # exit if price drops 4% from peak since entry (best risk-adjusted in sweep)
       max_positions: 5
       position_size_dollars: 5000
+      # Post-loss guards (fixes 1 and 2, 2026-12-11). The trader reads these
+      # off the strategy; the journal lookup lives in the trader because the
+      # journal is the only thing that knows when a symbol last failed.
+      loss_cooldown_hours: 24          # no re-entry to a symbol that closed at a loss within 24h
+      signal_change_epsilon: 0.5       # a re-entry must score at least 0.5 points off the losing entry's score
+      signal_change_lookback_days: 30  # how far back the losing entry is compared
   vix_spread_matrix:
     enabled: true                # paper-trading via Alpaca
     budget_pct: 25

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """V2 trader watchdog — alerts if trader hasn't run recently OR is crashing.
 
-Runs every 15 min during market hours (Mon-Fri 8am-2pm CT).
+Runs every 15 min during market hours (Mon-Fri 8am-3pm CT).
 - Log missing or >45 min stale during market hours → STALE alert
 - Log >24h old off-hours → CRITICAL (cron not firing at all)
 - Recent tracebacks/ValueError in log → CRASHING alert (catches the bug
@@ -25,9 +25,10 @@ ALERT = Path("/tmp/v2_trader.alert")
 # 90 minutes of every session.
 CENTRAL = ZoneInfo("America/Chicago")
 
-# The trader runs on cron `*/30 8-14 * * 1-5`, so its ticks land 08:00
-# through 14:30 CT. Mirror that window here (through 14:59 so a missed
-# 14:30 tick is still caught) rather than using an exchange-session window:
+# The trader runs on cron `*/30 8-13` plus `*/15 14-15`, so its ticks
+# land 08:00 through 15:00 CT (the close). Mirror that window here (through
+# 14:59 so a missed 14:45 tick is still caught) rather than using an
+# exchange-session window:
 # the trader ticks on holidays too, so its liveness is a cron question,
 # not a market-hours question.
 #

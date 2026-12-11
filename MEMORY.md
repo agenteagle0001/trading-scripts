@@ -348,8 +348,59 @@ Two OpenClaw sessions work on this system without seeing each other. Coordinatio
 - [ ] SPY ML retrain (model `trading/spy_model.pkl` is 69 days stale, not 189 - TODO.md is wrong)
 - [ ] Volume filter - keep 1.0-1.2x per backtest; consider a trend filter for more signals
 - [ ] Review rsi_stock TP/SL bands (8% TP / 4% SL / 4% trail) now that the bridge fires
-- [ ] Git repo for trading-scripts (no version control, and the crontab was reverted twice)
+- [x] Git repo for trading-scripts (DONE 2026-12-11 - repo live, 56 commits pushed to github.com/agenteagle0001/trading-scripts)
+- [ ] Revoke + delete the two dead `ghp_` tokens still in `~/Documents/GitHubKey.txt` (Captain)
+
+## GitHub identity (2026-12-11) <!-- project: github.com/agenteagle0001/trading-scripts -->
+- `gh` 2.76.1 at `~/.local/bin/gh` (Gateway PATH). Operator ran `gh auth login --web` -> OAuth `gho_` token.
+- Global git credential helper: `gh auth git-credential` for github.com + gist.github.com. **Never embed a token in a remote URL again** - it dies silently in `.git/config`.
+- `private/github.env` holds `GH_TOKEN` (valid PAT, scopes repo/workflow), chmod 600. `GH_TOKEN`/`GITHUB_TOKEN` are the ambient fallback OpenClaw reads for github_read/search/publish.
+- `github_identity_status` = available, account `agenteagle0001`, evidence github-api. `tools.github` left unset (native `gh` identity wins).
+- Skill `github-credential-wiring` holds the audit-then-wire procedure and failure modes.
 
 ---
 
-_Last updated: 2026-11-02 (v2 trading system live; 4 correctness bugs fixed; TSLA +$1,500 realized)_
+## The 5 stock fixes (2026-12-11) <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+Approved 11:17 CT, written 14:40 CT. The telegram session died with a context
+overflow before any code landed; `trading/v2/` was byte-identical to HEAD.
+
+- **Fix 1 - loss cooldown.** No re-entry to a symbol closed at a loss within
+  `loss_cooldown_hours` (24). Anchor: `Journal.last_loss()`.
+- **Fix 2 - unchanged-signal gate.** No re-entry whose score is within
+  `signal_change_epsilon` (0.5) of the losing entry's score. **Freshness was
+  never the issue** - MU's score was 106.1 on every scan from 14:30 to 20:30 CT
+  while `MAX_SCAN_AGE_HOURS` was 2.0. A new file carrying an old signal is a
+  new file.
+- **Fix 3 - the trader must tick through the close.** Cron went from
+  `*/30 8-14` to `*/30 8-13` + `*/15 14-15`. MU's trail was crossed inside
+  the 14:30->15:00 window and no tick existed to see it.
+- **Fix 4 - daily loss cap on rsi_stock.** 2% of **equity**, realized +
+  unrealized, gated in `core/risk.py:check_trade`. A realized-only cap misses
+  the bigger loss: on 12/10 the open MU leg was -$297 while realized was -$102.
+- **Fix 5 - journal reconciliation.** Rows carry the broker's fill
+  (`entry_price`, `entry_qty`, `fill_source`, `exit_order_id`), and
+  `scripts/reconcile_journal.py` rewrote 16 historical rows: the journal said
+  +$943.74 (7W/9L), the broker's fills say **+$958.94 (6W/10L)**.
+
+### Lesson: buying power is not equity (2026-12-11) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The paper account's buying power is **4x cash** (Alpaca's multiplier): cash
+$13,395, buying power $84,039, equity $24,273. Every risk-layer percentage
+that uses buying power as its base is **3.5x looser than it looks** - the
+exposure cap reads as $50,423 against $24,273 of equity. The daily loss cap
+is measured against equity. The other caps were left alone (Captain sign-off
+required) and are still open.
+
+### Lesson: a failed session loses the work, not the plan (2026-12-11) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The telegram session hit `context_overflow` -> model fallback -> auto-compaction
+failure and died mid-task, twice, 45 min apart. The Captain's "OK lets
+implement the 5 stock fixes" (11:17) and "stock fixes done?" (13:04) both
+landed in a dead session. **Read the session history before re-doing work** -
+`sessions_history` on the other session's key answered in one call what
+`git diff` could not: that the design was already settled and nothing had
+been written.
+
+---
+
+_Last updated: 2026-12-11 (5 stock fixes implemented and live; journal reconciled to broker truth)_
+

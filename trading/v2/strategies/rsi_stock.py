@@ -82,6 +82,12 @@ class RSIStockStrategy(Strategy):
         trail_pct: float = 0.05,
         max_positions: int = 5,
         position_size_dollars: float = 5000.0,
+        # 2026-12-11: post-loss guards (fixes 1 and 2). The trader reads these
+        # off the strategy; the journal lookup lives there because the
+        # journal is the only thing that knows when a symbol last failed.
+        loss_cooldown_hours: float = 24.0,
+        signal_change_epsilon: float = 0.5,
+        signal_change_lookback_days: float = 30.0,
         universe: list = None,
     ):
         if not universe:
@@ -94,6 +100,9 @@ class RSIStockStrategy(Strategy):
         self.trail_pct = trail_pct
         self.max_positions = max_positions
         self.position_size_dollars = position_size_dollars
+        self.loss_cooldown_hours = loss_cooldown_hours
+        self.signal_change_epsilon = signal_change_epsilon
+        self.signal_change_lookback_days = signal_change_lookback_days
         self.universe = list(universe)
 
     def evaluate(self, registry) -> list:

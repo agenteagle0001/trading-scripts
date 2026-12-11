@@ -84,6 +84,40 @@ class Broker:
         r.raise_for_status()
         return r.json() or []
 
+    def get_orders_paged(self, status: str = "closed", limit: int = 500,
+                         until: Optional[str] = None) -> list:
+        """Every order of a status, walking backwards through time.
+
+        Alpaca returns at most `limit` orders per page and orders newest
+        first, so a full history needs the cursor walked back with `until`.
+        """
+        out = []
+        params = {"status": status, "limit": limit}
+        cursor = until
+        while True:
+            if cursor:
+                params["until"] = cursor
+            r = self._req("GET", "/v2/orders", params=params)
+            r.raise_for_status()
+            page = r.json() or []
+            if not page:
+                break
+            out.extend(page)
+            if len(page) < limit:
+                break
+            oldest = min((o.get("submitted_at") or "") for o in page)
+            if not oldest or oldest == cursor:
+                break
+            cursor = oldest
+        return out
+
+    def get_order(self, order_id: str) -> dict:
+        """One order by id — the filled_avg_price / filled_qty are the truth
+        about what the broker actually paid."""
+        r = self._req("GET", f"/v2/orders/{order_id}")
+        r.raise_for_status()
+        return r.json() or {}
+
     def get_session(self, date_str: str) -> Optional[dict]:
         """Regular-session hours for a date, in Eastern time.
 

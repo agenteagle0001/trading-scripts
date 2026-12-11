@@ -17,13 +17,14 @@
 0 0 * * 1 cd /home/colton/.openclaw/workspace/kalshi && /usr/bin/python3 retrain_from_log.py >> /home/colton/.openclaw/workspace/kalshi/retrain.log 2>&1
 
 # --- Unified v2 trader (rsi_stock + vix_spread_matrix, 30-min ticks) ---
-*/30 8-14 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 trader.py >> /tmp/v2_trader.log 2>&1
+*/30 8-13 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 trader.py >> /tmp/v2_trader.log 2>&1
+*/15 14-15 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 trader.py >> /tmp/v2_trader.log 2>&1
 
 # --- SPY intraday mean-reversion (5-min ticks, separate runner) ---
 */5 8-15 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 spy_intraday_runner.py >> /tmp/spy_intraday.log 2>&1
 
 # --- V2 trader watchdog (every 15m during market hours) ---
-*/15 8-14 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 scripts/watchdog.py >> /tmp/v2_watchdog.log 2>&1
+*/15 8-15 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 scripts/watchdog.py >> /tmp/v2_watchdog.log 2>&1
 
 # --- Crontab integrity check (nightly 11:30 PM) ---
 30 23 * * * /usr/bin/python3 /home/colton/.openclaw/workspace/trading/v2/scripts/crontab_integrity_check.py >> /tmp/v2_crontab_check.log 2>&1

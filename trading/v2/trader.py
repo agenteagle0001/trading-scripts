@@ -148,6 +148,85 @@ def _filter_pending(proposals, open_symbols: set):
     return [p for p in proposals if p.symbol not in open_symbols]
 
 
+def _filled_price(order_body: dict):
+    """The broker's average fill price for an order, if it filled.
+
+    The order body Alpaca returns carries filled_avg_price once the order is
+    filled. That is the price the position was actually opened or closed at,
+    and the only price a journal row can reconcile against.
+    """
+    if not order_body:
+        return None
+    raw = order_body.get("filled_avg_price")
+    if raw in (None, "", "0", "0.0"):
+        return None
+    try:
+        price = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return price or None
+
+
+def _filled_qty(order_body: dict):
+    """The broker's filled quantity for an order, if it filled."""
+    if not order_body:
+        return None
+    raw = order_body.get("filled_qty")
+    if raw in (None, "", "0", "0.0"):
+        return None
+    try:
+        qty = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return qty or None
+
+
+def _post_loss_guard(journal, prop, strat, now=None) -> str:
+    """Reason to deny an entry because the last trade in this symbol failed.
+
+    Two rules, both born from the 2026-12-10 MU loss:
+
+    1. Loss cooldown — a symbol closed at a loss within N hours (default 24)
+       is not re-entered at all. MU's re-entry came 30 minutes after its
+       stop-out, so even a 4h cooldown catches it.
+
+    2. Unchanged signal — a re-entry whose score matches the score on the
+       losing entry is the SAME signal that just failed, so it is blocked
+       even once the cooldown has expired. Freshness was never the issue:
+       MAX_SCAN_AGE_HOURS is 2.0 and every MU scan from 14:30 to 20:30 CT
+       carried the identical score of 106.1.
+
+    Returns a reason string, or None when the entry is allowed.
+    """
+    cooldown_hours = float(getattr(strat, "loss_cooldown_hours", 0) or 0)
+    lookback_days = float(getattr(strat, "signal_change_lookback_days", 0) or 0)
+    epsilon = float(getattr(strat, "signal_change_epsilon", 0) or 0)
+
+    if cooldown_hours > 0:
+        recent = journal.last_loss(prop.symbol, within_hours=cooldown_hours, now=now)
+        if recent:
+            return (f"loss cooldown — {prop.symbol} closed at a loss "
+                    f"(${float(recent.get('exit_pnl') or 0):,.2f}) at "
+                    f"{recent.get('timestamp_close')}; no re-entry for "
+                    f"{cooldown_hours:g}h")
+
+    if lookback_days > 0 and epsilon > 0:
+        prior = journal.last_loss_within_days(prop.symbol, lookback_days, now=now)
+        if prior:
+            entry_score = (prior.get("tags") or {}).get("score")
+            cur_score = (prop.tags or {}).get("score")
+            if entry_score is not None and cur_score is not None:
+                try:
+                    delta = abs(float(cur_score) - float(entry_score))
+                except (TypeError, ValueError):
+                    delta = None
+                if delta is not None and delta <= epsilon:
+                    return (f"signal unchanged — score {cur_score} matches the "
+                            f"losing entry's score {entry_score} "
+                            f"(last loss ${float(prior.get('exit_pnl') or 0):,.2f})")
+    return None
+
+
 def load_strategies(config: dict, universe: dict) -> list:
     """Discover enabled strategies from config. Each strategies/<name>.py exposes a Strategy subclass."""
     strategies = []
@@ -184,7 +263,12 @@ def main():
     account = broker.get_account()
     buying_power = float(account.get("buying_power", 0) or 0)
 
-    risk = RiskLayer(RiskConfig(**config["risk"]), buying_power)
+    # Percentage limits that are meant to bound the account's risk are
+    # measured against EQUITY, not buying power: on this account buying power
+    # is 4x cash (paper multiplier), so a cap taken against it is 3.5x the
+    # intended size.
+    equity = float(account.get("equity") or account.get("portfolio_value") or buying_power)
+    risk = RiskLayer(RiskConfig(**config["risk"]), buying_power, equity=equity)
     journal = Journal(config["journal"]["path"])
 
     # Restore strategy tags for positions carried over from previous runs.
@@ -214,6 +298,18 @@ def main():
     print(f"[trader] option liquidity filter: OI>={opt_liq.min_open_interest}, "
           f"spread<={opt_liq.max_bid_ask_pct:.0%}, vol>={opt_liq.min_volume}")
     strategies = load_strategies(config, universe)
+
+    # Daily P&L per strategy, for the daily loss cap (fix 4). Realized comes
+    # from the journal, unrealized from the live registry. Both are needed:
+    # on 12/10 the open MU leg was down $297 while the realized part of the
+    # day was only -$102, so a realized-only cap misses the bigger loss.
+    for strat in strategies:
+        realized = journal.realized_today(strat.name)
+        unrealized = sum(float(p.unrealized_pl or 0) for p in registry.by_strategy(strat.name))
+        risk.set_daily_pnl(strat.name, realized, unrealized)
+        if realized or unrealized:
+            print(f"[trader] {strat.name} today: realized ${realized:+,.2f} "
+                  f"unrealized ${unrealized:+,.2f}")
 
     now_ct = datetime.now(CENTRAL)
     if not _session_allows_trading(broker, now_ct):
@@ -246,9 +342,24 @@ def main():
                 # Journal the close. Without this, exits never update the
                 # journal — stats stay at zero and stale "open" entries linger
                 # (they'd get re-tagged on later ticks).
+                # The broker's fill price is the truth (fix 5). A mark
+                # price at tick time is only what the ticker last showed:
+                # MU's 12/10 exit was booked from a $738.32 mark when the
+                # fill was $737.46, and the row never reconciled.
                 exit_price = pos.market_value / abs(pos.qty) if pos.qty else 0.0
-                pnl = (exit_price - pos.avg_entry_price) * abs(pos.qty)
-                journal.record_close(pos.symbol, exit_price, pnl, reason="EXIT")
+                fill_source = "mark"
+                fill_price = _filled_price(result)
+                filled_qty = _filled_qty(result)
+                if fill_price:
+                    exit_price = fill_price
+                    fill_source = "broker"
+                qty_closed = abs(pos.qty)
+                if filled_qty and filled_qty < qty_closed:
+                    qty_closed = filled_qty
+                pnl = (exit_price - pos.avg_entry_price) * qty_closed
+                journal.record_close(pos.symbol, exit_price, pnl, reason="EXIT",
+                                     fill_source=fill_source,
+                                     order_id=result.get("id", ""))
             break
 
     # 2. Re-sync after exits
@@ -276,6 +387,14 @@ def main():
         if not proposals:
             _log_cap_block(strat, registry)
         for prop in proposals:
+            # Post-loss cooldown + unchanged-signal gate (fixes 1 and 2).
+            # A symbol that just failed must not be re-bought on the same
+            # signal: MU was re-entered 30 minutes after its stop-out, with
+            # the identical scanner score (106.1) that had just failed.
+            blocked = _post_loss_guard(journal, prop, strat)
+            if blocked:
+                print(f"[trader] DENY entry {prop.symbol} ({strat.name}): {blocked}")
+                continue
             # Option-liquidity check for option symbols (heuristic: contains expiry digits)
             if _looks_like_option(prop.symbol):
                 liq = _check_option_liquidity(broker, prop.symbol, opt_liq)
@@ -313,7 +432,22 @@ def main():
                 # includes it. The registry is only re-synced from the
                 # broker between ticks.
                 tick_exposure.add(strat.name, sector, _proposed_notional(prop))
-                journal.record_open({**prop.__dict__, "order_id": result.get("id")})
+                # Record the broker's fill, not the proposal's price (fix 5).
+                # The proposal's notional is qty x the scanner's price, which
+                # is not what the broker paid: MU leg 1 on 12/10 was booked at
+                # $739.08 when the fill was $754.58.
+                row = {**prop.__dict__, "order_id": result.get("id")}
+                fill_price = _filled_price(result)
+                filled_qty = _filled_qty(result)
+                if fill_price:
+                    row["entry_price"] = fill_price
+                    row["entry_qty"] = filled_qty or prop.qty
+                    row["entry_notional"] = round(fill_price * (filled_qty or prop.qty), 2)
+                    row["notional"] = row["entry_notional"]
+                    row["fill_source"] = "broker"
+                else:
+                    row["fill_source"] = "proposal"
+                journal.record_open(row)
 
     print(f"[trader] tick complete\n")
 

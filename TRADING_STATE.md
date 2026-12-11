@@ -403,4 +403,37 @@ references the legacy scanner scripts it deleted.
 `HEARTBEAT.md` (emptied), and the legacy `agents/stock-scanner/` cleanup
 (`bull_scan.py`, `bullish_scan.py`, `scan.py`, `scan_bullish.py`, `scanner.py`,
 `scan_cron.sh`, `README.md`, `scan_venv/pyvenv.cfg`). The canonical scanner and the
-automation are unaffected — verified the wrapper still runs clean end to end.
+automation are unaffected - verified the wrapper still runs clean end to end.
+## 2026-12-11 ~14:45 CT - Main session: the 5 stock fixes are in and live <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+Approved by the Captain at 11:17 CT and lost with the telegram session's
+context overflow before any code was written. Implemented here.
+
+**Why:** the 12/10 session lost $612.93 (-2.5% of equity) on one name. MU was
+bought at 08:30, stopped out at 10:00, and bought AGAIN at 10:30 on the
+identical scanner score (106.1) that had just failed. No guard fired.
+
+| Fix | What |
+|---|---|
+| 1 | Loss cooldown: no re-entry to a symbol closed at a loss within 24h |
+| 2 | Unchanged-signal gate: no re-entry whose score matches the losing entry's (+/-0.5) |
+| 3 | Trader cron covers the close: `*/30 8-13` + `*/15 14-15` (14:00/14:15/14:30/14:45/15:00 CT) |
+| 4 | Daily loss cap on rsi_stock: 2% of EQUITY (~$485), realized + unrealized, gated in `core/risk.py` |
+| 5 | Journal reconciliation: rows carry the broker's fill; `scripts/reconcile_journal.py` rewrites history |
+
+**Crontab:** the trader line changed (one line -> two) and the watchdog line
+now covers hour 15, so the 15:00 tick is monitored.
+`.crontab_baseline.sha256` was re-initialised so the nightly check does not
+alert on the intentional change. The previous crontab is at
+`/tmp/crontab.old.v2`.
+
+**Journal truth:** after reconciliation the journal says +$958.94 (6 wins /
+10 losses / 16 closed) where it used to say +$943.74 (7/9). The broker's fills
+are the truth: MU leg 1 was -$102.73, not the -$97.57 the mark said.
+
+**Buying power is not equity:** this account's buying power is 4x cash (paper
+multiplier), so the risk layer's percentage limits are 3.5x looser than they
+look - max exposure reads as $50,423 against $24,273 of equity. The daily
+loss cap is measured against equity. The other caps still use buying power;
+that is a separate, unfixed issue.
+

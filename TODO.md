@@ -106,6 +106,25 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 
 ## Open
 
+### 2026-12-11 - the 5 stock fixes from the 12/10 loss (all live) <!-- project: github.com/agenteagle0001/trading-scripts -->
+- [x] **Fix 1 - loss cooldown.** No re-entry to a symbol closed at a loss within
+      24h (`loss_cooldown_hours`). MU was re-entered 30 min after its stop-out.
+- [x] **Fix 2 - unchanged-signal gate.** No re-entry whose score is within 0.5
+      of the losing entry's score (`signal_change_epsilon`). Freshness was never
+      the issue: MU's score was 106.1 on every scan for hours.
+- [x] **Fix 3 - the trader ticks through the close.** Cron `*/30 8-13` +
+      `*/15 14-15`; watchdog extended to hour 15; integrity baseline re-init.
+      MU's trail was crossed inside the 14:30-15:00 window with no tick to see it.
+- [x] **Fix 4 - daily loss cap on rsi_stock.** 2% of equity (~$485), counting
+      realized + unrealized, gated in `core/risk.py:check_trade`.
+- [x] **Fix 5 - journal reconciliation.** Rows carry the broker's fill;
+      `scripts/reconcile_journal.py` rewrote 16 rows. Journal now says
+      +$958.94 (6W/10L) where it said +$943.74 (7/9).
+- [ ] **Captain decision - the risk layer's other percentage limits still use
+      buying power, not equity.** Buying power is 4x cash on this paper account,
+      so the exposure cap reads as $50,423 against $24,273 of equity. Left alone
+      pending sign-off.
+
 > Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
 
 ### 2026-12-03 — the scan cron job was writing a new scanner every run <!-- project: github.com/agenteagle0001/trading-scripts -->
@@ -476,10 +495,11 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
       Sep +$1.68 | Oct -$33.32 | Nov -$37.06. The strategy was losing money.
 - [x] **Sizing overshot the risk cap**: `round(TARGET/price)` exceeded $4.00 on 38
       price points (e.g. $0.88 -> 5 contracts = $4.40). Now floor division.
-- [ ] **Kalshi entry rounding** — `execute_trade` still sends `price` at 2 decimals.
-      Live fills show 3.98 contracts @ $0.2380 (fractional count). Colton decision
-      pending: nearest-cent + `fill_or_kill`.
-- [ ] **Daily loss cap / circuit breaker** — decide after reconciliation.
+- [x] **Kalshi entry rounding** - DONE 2026-12-08 (commit `2ff10f0`): nearest-cent
+      price snapped to the market's grid + `fill_or_kill`. Live fills are whole
+      contracts at a valid tick.
+- [x] **Daily loss cap / circuit breaker** - DONE 2026-12-08 (commit `d7e9ec9`):
+      $6 daily loss cap on the Kalshi trader, counted against realized + pending.
 - [x] **Depth-ratio garbage poisoned the ML scaler** (2026-12-06, found while relaying a
       cron-tick log). `yes_depth_ratio = total_yes / (total_no + 1e-10)` produced values up to
       **1.8e16** on a one-sided book (the `+1e-10` guard avoided ZeroDivisionError but made

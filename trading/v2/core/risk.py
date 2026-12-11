@@ -1,6 +1,24 @@
-"""Risk gatekeeper. Every trade proposal passes through here before hitting broker."""
+"""Risk gatekeeper. Every trade proposal passes through here before hitting broker.
+
+Daily loss cap (2026-12-11)
+---------------------------
+The risk layer had exposure, position-count, per-strategy budget, sector and
+drawdown guards. It had NO daily loss guard for the stock strategy, and on
+2026-12-10 rsi_stock lost $612.93 (-2.5% of equity) without a single guard
+firing: every one of them measures exposure or history, not what the day cost.
+
+The cap counts REALIZED + UNREALIZED. MU's open leg was down $297.66 at the
+time of the worst drawdown while the realized part of the day was only
+-$102.72, so a realized-only cap would have let the bigger loss through.
+
+The cap is measured against EQUITY, not buying power. On this account buying
+power is 4x cash (Alpaca's paper multiplier): equity $24,273 against buying
+power $84,039. A cap taken against buying power would be $1,680 instead of
+the intended ~$485.
+"""
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Optional
 
 
 @dataclass
@@ -12,6 +30,10 @@ class RiskConfig:
     drawdown_pause_pct: float = 0.10    # -10% rolling window triggers pause
     rolling_window: int = 20
     drawdown_min_trades: int = 10        # don't pause before we have data
+    # Daily loss cap. 0 disables it. Per-strategy overrides live in
+    # daily_loss_caps; this is the fallback for strategies with no entry.
+    max_daily_loss_pct: float = 0.0
+    daily_loss_caps: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -29,15 +51,32 @@ class RiskCheck:
 
 
 class RiskLayer:
-    def __init__(self, config: RiskConfig, buying_power: float):
+    def __init__(self, config: RiskConfig, buying_power: float,
+                 equity: Optional[float] = None):
         self.config = config
         self.buying_power = buying_power
+        # Equity, not buying power, is the base for percentage limits that
+        # are meant to bound the account's risk. Buying power on this account
+        # is 4x cash, so percentages of it are percentages of a lever.
+        self.equity = float(equity) if equity else float(buying_power)
         self._strategy_pnl: dict = {}
+        self._daily_pnl: dict = {}
 
     def record_pnl(self, strategy: str, pnl: float) -> None:
         if strategy not in self._strategy_pnl:
             self._strategy_pnl[strategy] = deque(maxlen=self.config.rolling_window)
         self._strategy_pnl[strategy].append(pnl)
+
+    def set_daily_pnl(self, strategy: str, realized: float, unrealized: float) -> None:
+        """Today's P&L for a strategy: what is booked plus what is on the book."""
+        self._daily_pnl[strategy] = {
+            "realized": float(realized),
+            "unrealized": float(unrealized),
+        }
+
+    def daily_pnl(self, strategy: str) -> float:
+        d = self._daily_pnl.get(strategy, {"realized": 0.0, "unrealized": 0.0})
+        return d["realized"] + d["unrealized"]
 
     def _in_drawdown_pause(self, strategy: str) -> bool:
         history = self._strategy_pnl.get(strategy)
@@ -79,4 +118,14 @@ class RiskLayer:
                 )
         if self._in_drawdown_pause(strategy):
             return RiskCheck.deny(f"Strategy {strategy} in drawdown pause")
+        # Daily loss cap — the day already cost too much, so no new entries.
+        cap_pct = (cfg.daily_loss_caps or {}).get(strategy, cfg.max_daily_loss_pct)
+        if cap_pct and cap_pct > 0:
+            day_pnl = self.daily_pnl(strategy)
+            cap_dollars = self.equity * cap_pct
+            if day_pnl <= -cap_dollars:
+                return RiskCheck.deny(
+                    f"Daily loss cap for {strategy}: ${day_pnl:,.0f} today "
+                    f"(cap -${cap_dollars:,.0f} = {cap_pct:.0%} of equity)"
+                )
         return RiskCheck.ok()
