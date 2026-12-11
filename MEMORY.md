@@ -402,5 +402,25 @@ been written.
 
 ---
 
-_Last updated: 2026-12-11 (5 stock fixes implemented and live; journal reconciled to broker truth)_
+### Lesson: silencing a delivery also silences the failure alert (2026-12-11) <!-- project: github.com/agenteagle0001/trading-scripts -->
+The Captain killed the hourly scan messages on Telegram. The scan job
+(`hourly-bullish-scan`) now has `delivery.mode: none`, and the scan still
+writes `scans/<UTC>_bullish.txt` — the file the trader reads — so nothing
+about trading changed.
+
+But `mode: none` silenced the FAILURE alert too: a probe that broke the
+scanner produced no Telegram message at all. The signal path can die
+silently, which is exactly how 12/03 cost a real trade. The fix is a
+separate route (`failureAlert`), settable only through the CLI —
+the agent automations tool's update patch has no `failureDestination` and
+refuses command-payload jobs outright.
+
+**Rule:** when you turn a delivery off, check the failure route before you
+call it done. Verified both halves: a forced good run delivered nothing,
+a forced failing run delivered the alert.
+
+---
+
+_Last updated: 2026-12-11 (5 stock fixes live; hourly scan Telegram delivery off, failure alerts kept)_
+
 

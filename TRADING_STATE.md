@@ -436,4 +436,28 @@ multiplier), so the risk layer's percentage limits are 3.5x looser than they
 look - max exposure reads as $50,423 against $24,273 of equity. The daily
 loss cap is measured against equity. The other caps still use buying power;
 that is a separate, unfixed issue.
+## 2026-12-11 ~16:45 CT - Main session: hourly scan results no longer go to Telegram <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+The Captain killed the hourly scan messages. The job `hourly-bullish-scan`
+(5d2e77ac-3924-421d-9fd0-f81315d416a0) now runs with `delivery.mode: none`.
+
+**What did NOT change:** the scan itself. It still runs on `30 8-14 * * 1-5`
+CT, still runs `run_canonical_scan.sh` -> `hourly_bullish_scan_v10.py`, and
+still writes `scans/<UTC>_bullish.txt` — **that file is what the trader
+reads**. Verified by a forced run: the file appeared, Telegram did not.
+
+**The Telegram message was a subset of the trader's data**, not a different
+scan: the scanner writes one file and prints the same text to stdout; the
+wrapper trims stdout for delivery (header + TOP 5 + the [SAVED] path) while
+the trader reads the full 30-name ranking with the N/4 pass column.
+
+**Failure alerts were restored separately.** `delivery.mode: none` also
+silenced the failure alert — a probe that broke the scanner produced no
+message at all. A separate `failureAlert` route was set through the CLI
+(`--failure-alert --failure-alert-to telegram:7381765039 --failure-alert-after 1
+--failure-alert-cooldown 1h`), then verified with another deliberate
+failure: Telegram received "Automation hourly-bullish-scan failed ...".
+The agent automations tool cannot set this — its update patch has no
+`failureDestination` and it refuses command-payload jobs.
+
 

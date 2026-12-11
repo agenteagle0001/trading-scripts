@@ -177,11 +177,22 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
       bridge picks the newest scan by name, and a truncated scan still has its header, so
       it parses as "no passers" and the trader concludes there was no setup. The overlap
       is real — the scan fires at :30 past each hour and the trader also ticks at :30.
-- [ ] **Captain decision — the scan automation's delivery still goes to Telegram.** The
-      command payload's stdout is now the message, so the brief is produced by the
-      scanner rather than by a model summarising it. If you would rather have a
-      conversational summary, that needs a model back on the path and it should be a
-      SECOND, non-blocking step - never the thing that writes the file.
+- [x] **DECIDED 2026-12-11: the hourly scan results no longer go to Telegram.**
+      The job `hourly-bullish-scan` (5d2e77ac-3924-421d-9fd0-f81315d416a0) now has
+      `delivery.mode: none`. The scan still runs hourly and still writes the file the
+      trader reads — only the Telegram message is gone. Verified: a forced run wrote
+      `scans/<UTC>_bullish.txt` and delivered nothing to Telegram.
+- [x] **Scan FAILURES still reach Telegram.** Setting `delivery.mode: none` also
+      silences the failure alert, so a separate route was configured through the CLI
+      (`openclaw cron edit --failure-alert ... --failure-alert-to telegram:7381765039
+      --failure-alert-after 1 --failure-alert-cooldown 1h`). Verified by deliberately
+      breaking the scanner: the run failed and Telegram received
+      "Automation hourly-bullish-scan failed ... command exited with code 1".
+      **The agent automations tool cannot set this** — its update patch has no
+      `failureDestination`, and it refuses command-payload jobs entirely.
+- [ ] **Captain decision — if you want a conversational summary back.** That needs a
+      model back on the path and it should be a SECOND, non-blocking step - never the
+      thing that writes the file.
 
 ### 2026-12-03 — the intraday runner could double-sell a position <!-- project: github.com/agenteagle0001/trading-scripts -->
 
