@@ -42,6 +42,46 @@ _FILL_CACHE = {"ts": 0.0, "data": None}
 _BAL_CACHE = {"ts": 0.0, "data": None}
 _SETTLE_CACHE = {"ts": 0.0, "data": None}
 
+# Completeness flags. A truncated fetch (e.g. HTTP 429 mid-pagination) must
+# NOT be treated as "this order never filled" -- that would silently wipe
+# real P&L. Callers check these before writing anything.
+_FILLS_COMPLETE = {"v": True}
+_SETTLE_COMPLETE = {"v": True}
+
+# Last known good balance per shard, used when a fetch is rate limited.
+_BAL_LAST = {}
+
+
+def _get_json(url, path, tries=4, backoff=0.7):
+    """GET with retry on 429. Returns (json, ok).
+
+    ok=False means "could not get a complete answer" -- which is NOT the same
+    as an empty result. The Kalshi read budget is tight and the portfolio
+    endpoints return HTTP 429 under load.
+    """
+    last = None
+    for attempt in range(tries):
+        try:
+            r = requests.get(url, headers=_signed_headers("GET", path), timeout=20)
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+            time.sleep(backoff * (attempt + 1))
+            continue
+        if r.status_code == 200:
+            try:
+                return r.json(), True
+            except Exception as e:
+                last = f"bad json: {e}"
+                break
+        if r.status_code == 429:
+            last = "HTTP 429 (rate limited)"
+            time.sleep(backoff * (attempt + 1) * 2)
+            continue
+        last = f"HTTP {r.status_code}"
+        break
+    print(f"[WARN] GET {path} failed: {last}")
+    return None, False
+
 
 def _signed_headers(method, path):
     """Build Kalshi auth headers. `path` must NOT include a query string."""
@@ -74,20 +114,16 @@ def get_fills(ttl=300):
 
     fills = []
     cursor = ""
+    complete = True
     path = "/trade-api/v2/portfolio/fills"
     for _ in range(60):
         url = "https://api.elections.kalshi.com" + path
         if cursor:
             url += "?cursor=" + urllib.parse.quote(cursor, safe="")
-        try:
-            r = requests.get(url, headers=_signed_headers("GET", path), timeout=20)
-        except Exception as e:
-            print(f"[WARN] fills fetch failed: {e}")
+        data, ok = _get_json(url, path)
+        if not ok:
+            complete = False
             break
-        if r.status_code != 200:
-            print(f"[WARN] fills fetch HTTP {r.status_code}")
-            break
-        data = r.json()
         batch = data.get("fills", []) or []
         fills.extend(batch)
         cursor = data.get("cursor", "") or ""
@@ -96,6 +132,7 @@ def get_fills(ttl=300):
 
     _FILL_CACHE["ts"] = now
     _FILL_CACHE["data"] = fills
+    _FILLS_COMPLETE["v"] = complete
     return fills
 
 
@@ -112,20 +149,16 @@ def get_settlements(ttl=300):
 
     out = {}
     cursor = ""
+    complete = True
     path = "/trade-api/v2/portfolio/settlements"
     for _ in range(60):
         url = "https://api.elections.kalshi.com" + path
         if cursor:
             url += "?cursor=" + urllib.parse.quote(cursor, safe="")
-        try:
-            r = requests.get(url, headers=_signed_headers("GET", path), timeout=20)
-        except Exception as e:
-            print(f"[WARN] settlements fetch failed: {e}")
+        data, ok = _get_json(url, path)
+        if not ok:
+            complete = False
             break
-        if r.status_code != 200:
-            print(f"[WARN] settlements fetch HTTP {r.status_code}")
-            break
-        data = r.json()
         batch = data.get("settlements", []) or []
         for s_ in batch:
             rev = float(s_.get("revenue_dollars", s_.get("revenue", 0)) or 0)
@@ -145,6 +178,7 @@ def get_settlements(ttl=300):
 
     _SETTLE_CACHE["ts"] = now
     _SETTLE_CACHE["data"] = out
+    _SETTLE_COMPLETE["v"] = complete
     return out
 
 
@@ -177,7 +211,7 @@ def filled_order_ids():
     return {f.get("order_id") for f in get_fills() if f.get("order_id")}
 
 
-def get_available_balance(exchange_index=EXCHANGE_INDEX, ttl=60):
+def get_available_balance(exchange_index=EXCHANGE_INDEX, ttl=300):
     """Cash available on a given exchange shard.
 
     Kalshi splits collateral per exchange_index. This trader books on
@@ -189,25 +223,32 @@ def get_available_balance(exchange_index=EXCHANGE_INDEX, ttl=60):
         bal = _BAL_CACHE["data"]
     else:
         path = "/trade-api/v2/portfolio/balance"
-        try:
-            r = requests.get("https://api.elections.kalshi.com" + path,
-                             headers=_signed_headers("GET", path), timeout=20)
-            bal = r.json() if r.status_code == 200 else None
-        except Exception as e:
-            print(f"[WARN] balance fetch failed: {e}")
-            bal = None
-        _BAL_CACHE["ts"] = now
-        _BAL_CACHE["data"] = bal
+        bal, ok = _get_json("https://api.elections.kalshi.com" + path, path)
+        if ok:
+            _BAL_CACHE["ts"] = now
+            _BAL_CACHE["data"] = bal
 
     if not bal:
-        return None
+        # Balance UNKNOWN (rate limited / network). Do NOT fall back to the
+        # uncapped TARGET_DOLLAR budget -- that is how the bot used to place
+        # orders it could not fund, which came back insufficient_balance and
+        # silently killed trading for 12 days.
+        last = _BAL_LAST.get(exchange_index)
+        if last is not None:
+            print(f"[WARN] balance unknown; using last known ${last:.4f} on shard {exchange_index}")
+            return last
+        print(f"[WARN] balance unknown on shard {exchange_index}; treating as $0 (no trade sized)")
+        return 0.0
+
     for b in bal.get("balance_breakdown", []) or []:
         if int(b.get("exchange_index", -1)) == int(exchange_index):
             try:
-                return float(b.get("balance", 0))
+                val = float(b.get("balance", 0))
             except (TypeError, ValueError):
-                return None
-    return None
+                return 0.0
+            _BAL_LAST[exchange_index] = val
+            return val
+    return 0.0
 
 
 def compute_count(price, budget=None):
@@ -859,8 +900,14 @@ def build_order_payload(ticker, direction, price, price_ranges=None,
     # floor() (not round) so price*count never exceeds the cap.
     budget = TARGET_DOLLAR
     avail = get_available_balance()
-    if avail is not None:
-        budget = min(budget, avail)
+    if avail is None:
+        # Balance could not be determined. Fail CLOSED: sizing to the full
+        # TARGET_DOLLAR here is exactly how the bot used to place orders it
+        # could not fund (insufficient_balance), which silently killed
+        # trading for 12 days. An unknown balance means no trade.
+        print("[SKIP] balance unknown; not sizing a trade")
+        return None, 0, snap_to_grid(price, price_ranges)
+    budget = min(budget, avail)
 
     snapped = snap_to_grid(price, price_ranges)
     count = compute_count(snapped, budget)

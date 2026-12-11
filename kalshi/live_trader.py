@@ -10,7 +10,7 @@ from executor import (
     get_all_signals, get_ml_signal_v2, get_order_flow_signal,
     execute_trade, get_position, load_state, save_state, log_signal,
     get_fills, filled_order_ids, get_available_balance, compute_count,
-    get_settlements, build_order_payload,
+    get_settlements, build_order_payload, _FILLS_COMPLETE, _SETTLE_COMPLETE,
     TARGET_DOLLAR
 )
 import json, re
@@ -289,6 +289,13 @@ def resolve_trades():
     if not settlements:
         return
 
+    # A TRUNCATED fetch (HTTP 429 mid-pagination) is not evidence that an
+    # order never filled. Concluding "no fill" from a partial fills list
+    # would wipe real P&L, so only settle rows when the fetch was complete.
+    fills_complete = _FILLS_COMPLETE.get("v", True)
+    if not fills_complete:
+        print("[WARN] fills fetch incomplete; deferring no-fill conclusions")
+
     # Fill truth: an order with no fill is not a trade.
     fills_by_order = defaultdict(list)
     for f in fills:
@@ -338,6 +345,10 @@ def resolve_trades():
             # No fill evidence so far. If the market is still live the order
             # may still fill, so leave it unresolved rather than erasing it.
             if not _market_expired(trade) and ticker not in settlements:
+                continue
+            if not fills_complete and ticker not in settlements:
+                # Cannot prove this never filled -- the fills list may be
+                # truncated. Leave it alone rather than erase real P&L.
                 continue
             trade["result"] = "no_fill"
             trade["won"] = None
