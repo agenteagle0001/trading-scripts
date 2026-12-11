@@ -385,11 +385,24 @@ overflow before any code landed; `trading/v2/` was byte-identical to HEAD.
 
 ### Lesson: buying power is not equity (2026-12-11) <!-- project: github.com/agenteagle0001/trading-scripts -->
 The paper account's buying power is **4x cash** (Alpaca's multiplier): cash
-$13,395, buying power $84,039, equity $24,273. Every risk-layer percentage
+$14,611, buying power $85,600, equity $24,309. Every risk-layer percentage
 that uses buying power as its base is **3.5x looser than it looks** - the
-exposure cap reads as $50,423 against $24,273 of equity. The daily loss cap
-is measured against equity. The other caps were left alone (Captain sign-off
-required) and are still open.
+exposure cap read as $51,360 against $24,309 of equity.
+
+**Fixed the same day.** `risk.base` is now `equity` (or `cash`); buying
+power is not an allowed base and a missing base fails CLOSED rather than
+falling back to margin. Caps: max exposure $14,586, strategy budget $6,077,
+sector $7,293, daily loss 2% = $486.
+
+**The consequence, which is the point:** rsi_stock's book was $9,698 against
+a $6,077 budget, so new stock entries are denied until it shrinks. The
+strategy's own sizing ($5,000 x 5 positions = $25,000) never fit the budget
+— under the old buying-power base it fit by accident.
+
+**Rule:** a percentage cap measured against margin is not a limit; the broker
+will always offer more. Tightening the base is not free: it can block the
+strategy it was meant to protect. Check the live book against the new caps
+BEFORE switching, or the change lands as a silent no-trading week.
 
 ### Lesson: a failed session loses the work, not the plan (2026-12-11) <!-- project: github.com/agenteagle0001/trading-scripts -->
 The telegram session hit `context_overflow` -> model fallback -> auto-compaction

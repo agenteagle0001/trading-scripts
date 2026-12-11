@@ -107,10 +107,16 @@ check("a different strategy is tracked separately", t.strategy("vix_spread_matri
 check("total still sums everything", t.total == 7100.0, f"got {t.total}")
 check("a different sector is tracked separately", t.sector("index") == 100.0)
 
-print("\n== 5. faithful replay: today's 09:30 tick, NFLX must now be denied ==")
+print("\n== 5. faithful replay: today's 09:30 tick under the equity base ==")
 # Exact figures from the live 2026-12-01 09:30 tick.
+#
+# 2026-12-11: the caps are measured against EQUITY, not buying power. On
+# this account buying power was 4x cash (paper multiplier), so the old
+# budget of 25% x $81,822 = $20,455 was 83% of the account's real size.
+# The equity-based budget is 25% x $24,583 = $6,146.
+EQUITY = 24583.0
 BUYING_POWER = 81822.0
-budget = BUYING_POWER * 0.25
+budget = EQUITY * 0.25
 prior_exposure = 4950.0 + 4788.0 + 4925.0   # DIS + GOOGL + QCOM
 TSLA_NOTIONAL = 12 * 418.756666
 NFLX_NOTIONAL = 81 * 61.36
@@ -118,30 +124,56 @@ NFLX_NOTIONAL = 81 * 61.36
 risk = RiskLayer(RiskConfig(max_total_exposure_pct=0.60, max_open_positions=8,
                              per_strategy_budget_pct=0.25, per_sector_cap_pct=0.30,
                              drawdown_pause_pct=0.10, rolling_window=20,
-                             drawdown_min_trades=10), BUYING_POWER)
+                             drawdown_min_trades=10),
+                  BUYING_POWER, equity=EQUITY, cash=13683.0)
 
-tick = trader._TickExposure()
-allowed, running = [], prior_exposure
-for sym, notional in (("TSLA", TSLA_NOTIONAL), ("NFLX", NFLX_NOTIONAL)):
-    check_res = risk.check_trade(
-        current_exposure=running + tick.total,
-        current_position_count=3 + len(allowed),
-        strategy="rsi_stock",
-        proposed_exposure=notional,
-        strategy_exposure=prior_exposure + tick.strategy("rsi_stock"),
-        sector="auto", sector_exposure=tick.sector("auto"))
-    if check_res.allowed:
-        allowed.append(sym)
-        tick.add("rsi_stock", "auto", notional)
-        running += notional
 
-check("TSLA is allowed (it fits)", "TSLA" in allowed, f"allowed {allowed}")
-check("NFLX is now DENIED — the basket no longer exceeds budget",
-      "NFLX" not in allowed, f"allowed {allowed}")
+def replay(prior):
+    """Run the two proposals against the risk layer, return what was allowed."""
+    tick = trader._TickExposure()
+    allowed, running = [], prior
+    for sym, notional in (("TSLA", TSLA_NOTIONAL), ("NFLX", NFLX_NOTIONAL)):
+        res = risk.check_trade(
+            current_exposure=running + tick.total,
+            current_position_count=3 + len(allowed),
+            strategy="rsi_stock",
+            proposed_exposure=notional,
+            strategy_exposure=prior + tick.strategy("rsi_stock"),
+            sector="auto", sector_exposure=tick.sector("auto"))
+        if res.allowed:
+            allowed.append(sym)
+            tick.add("rsi_stock", "auto", notional)
+            running += notional
+    return allowed, running
+
+
+# (a) The basket that actually existed at 09:30 on 12/01: $14,663 of prior
+# rsi_stock exposure. Against an equity-based budget of $6,146 it was
+# already 2.4x over, so the FIRST proposal is denied too. That is the whole
+# point: the old code allowed a $24,658 basket on a $24,583 account.
+allowed_full, running_full = replay(prior_exposure)
+check("the 12/01 basket is denied from the first proposal",
+      allowed_full == [], f"allowed {allowed_full}")
+check("the prior book alone already exceeded the equity-based budget",
+      prior_exposure > budget,
+      f"${prior_exposure:,.0f} vs budget ${budget:,.0f}")
+
+# (b) The same two proposals against a book that fits: the first fits, the
+# second does not. This is the original intent of this test - a proposal is
+# measured in real dollars, and the basket stops at the budget.
+allowed_small, running_small = replay(950.0)
+check("TSLA is allowed when the book fits", "TSLA" in allowed_small,
+      f"allowed {allowed_small}")
+check("NFLX is DENIED — the basket would exceed budget",
+      "NFLX" not in allowed_small, f"allowed {allowed_small}")
 check("true running exposure stays within the strategy budget",
-      running <= budget, f"${running:,.0f} vs budget ${budget:,.0f}")
+      running_small <= budget, f"${running_small:,.0f} vs budget ${budget:,.0f}")
+
+# (c) Sanity: the pre-fix path really did exceed the OLD budget, which is
+# why this test existed in the first place.
+old_budget = BUYING_POWER * 0.25
 check("the old behaviour would have let NFLX through",
-      prior_exposure + TSLA_NOTIONAL + NFLX_NOTIONAL > budget,
+      prior_exposure + TSLA_NOTIONAL + NFLX_NOTIONAL > old_budget,
       "sanity: the pre-fix path really did exceed budget")
 
 print("\n== 6. the two fixes are wired into the live entry path ==")

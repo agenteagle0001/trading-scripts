@@ -61,6 +61,10 @@ universe:
     - XLU
 
 risk:
+  # What every percentage cap is measured against: "equity" or "cash".
+  # NOT buying power - on this account buying power is 4x cash (margin), so a
+  # percentage of it is not a limit. Set 2026-12-11.
+  base: equity
   max_total_exposure_pct: 0.60
   max_open_positions: 8
   per_strategy_budget_pct: 0.25

@@ -1,5 +1,24 @@
 """Risk gatekeeper. Every trade proposal passes through here before hitting broker.
 
+What the percentages are measured against
+----------------------------------------
+**Buying power is margin, not size.** On this account the paper multiplier is
+4: cash $13,395, buying power $84,039, equity $24,273. Every cap expressed
+as a percentage of buying power is therefore a percentage of a LEVER:
+
+    max exposure   0.60 x $84,039 = $50,423   (208% of equity)
+    strategy budget 0.25 x $84,039 = $21,009  (87% of equity)
+    sector cap     0.30 x $84,039 = $25,212  (104% of equity)
+
+Those numbers look like risk limits and are not. The caps are now measured
+against `config.base`:
+
+    base: equity   (default) - the account's real size
+    base: cash                - only what is actually deployable
+
+Buying power is not an option. A cap measured against it cannot limit
+anything, because the broker will always offer more of it.
+
 Daily loss cap (2026-12-11)
 ---------------------------
 The risk layer had exposure, position-count, per-strategy budget, sector and
@@ -10,15 +29,15 @@ firing: every one of them measures exposure or history, not what the day cost.
 The cap counts REALIZED + UNREALIZED. MU's open leg was down $297.66 at the
 time of the worst drawdown while the realized part of the day was only
 -$102.72, so a realized-only cap would have let the bigger loss through.
-
-The cap is measured against EQUITY, not buying power. On this account buying
-power is 4x cash (Alpaca's paper multiplier): equity $24,273 against buying
-power $84,039. A cap taken against buying power would be $1,680 instead of
-the intended ~$485.
 """
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
+
+
+# The bases a cap may be measured against. Buying power is deliberately not
+# in the list: it is margin, and a percentage of margin is not a limit.
+VALID_BASES = ("equity", "cash")
 
 
 @dataclass
@@ -30,6 +49,8 @@ class RiskConfig:
     drawdown_pause_pct: float = 0.10    # -10% rolling window triggers pause
     rolling_window: int = 20
     drawdown_min_trades: int = 10        # don't pause before we have data
+    # What every percentage cap is measured against: "equity" or "cash".
+    base: str = "equity"
     # Daily loss cap. 0 disables it. Per-strategy overrides live in
     # daily_loss_caps; this is the fallback for strategies with no entry.
     max_daily_loss_pct: float = 0.0
@@ -52,15 +73,48 @@ class RiskCheck:
 
 class RiskLayer:
     def __init__(self, config: RiskConfig, buying_power: float,
-                 equity: Optional[float] = None):
+                 equity: Optional[float] = None, cash: Optional[float] = None):
         self.config = config
-        self.buying_power = buying_power
-        # Equity, not buying power, is the base for percentage limits that
-        # are meant to bound the account's risk. Buying power on this account
-        # is 4x cash, so percentages of it are percentages of a lever.
-        self.equity = float(equity) if equity else float(buying_power)
+        # Kept for reference only. No cap is measured against it.
+        self.buying_power = float(buying_power or 0)
+        self.equity = float(equity or 0)
+        self.cash = float(cash or 0)
+
+        self.base_name = (config.base or "equity").strip().lower()
+        if self.base_name not in VALID_BASES:
+            raise ValueError(
+                f"risk base must be one of {VALID_BASES}, got {config.base!r}. "
+                "Buying power is margin on this account, so a cap measured "
+                "against it is a lever, not a limit."
+            )
+
+        if self.base_name == "equity":
+            self.base_amount = self.equity or self.cash
+        else:
+            self.base_amount = self.cash or self.equity
+
         self._strategy_pnl: dict = {}
         self._daily_pnl: dict = {}
+
+    @property
+    def base_is_available(self) -> bool:
+        """False when the broker gave us neither equity nor cash.
+
+        A missing base is not a reason to fall back to buying power — that is
+        the bug this file exists to prevent. It means: no entries.
+        """
+        return self.base_amount > 0
+
+    def caps(self) -> dict:
+        """The dollar caps in force right now. For the log and for tests."""
+        b = self.base_amount
+        return {
+            "base_name": self.base_name,
+            "base_amount": b,
+            "max_total_exposure": b * self.config.max_total_exposure_pct,
+            "strategy_budget": b * self.config.per_strategy_budget_pct,
+            "sector_cap": b * self.config.per_sector_cap_pct,
+        }
 
     def record_pnl(self, strategy: str, pnl: float) -> None:
         if strategy not in self._strategy_pnl:
@@ -98,20 +152,27 @@ class RiskLayer:
         sector_exposure: float = 0.0,
     ) -> RiskCheck:
         cfg = self.config
-        max_total = self.buying_power * cfg.max_total_exposure_pct
+        if not self.base_is_available:
+            # Fail closed: without a real base there is no limit to check
+            # against, and guessing one is how this bug happened.
+            return RiskCheck.deny(
+                f"Risk base unavailable ({self.base_name}) — no entries this tick"
+            )
+        base = self.base_amount
+        max_total = base * cfg.max_total_exposure_pct
         if current_exposure + proposed_exposure > max_total:
             return RiskCheck.deny(
                 f"Total exposure ${current_exposure + proposed_exposure:.0f} > cap ${max_total:.0f}"
             )
         if current_position_count >= cfg.max_open_positions:
             return RiskCheck.deny(f"Already at max {cfg.max_open_positions} positions")
-        budget = self.buying_power * cfg.per_strategy_budget_pct
+        budget = base * cfg.per_strategy_budget_pct
         if strategy_exposure + proposed_exposure > budget:
             return RiskCheck.deny(
                 f"Strategy {strategy} budget ${strategy_exposure + proposed_exposure:.0f} > ${budget:.0f}"
             )
         if sector:
-            sector_cap = self.buying_power * cfg.per_sector_cap_pct
+            sector_cap = base * cfg.per_sector_cap_pct
             if sector_exposure + proposed_exposure > sector_cap:
                 return RiskCheck.deny(
                     f"Sector {sector} cap ${sector_exposure + proposed_exposure:.0f} > ${sector_cap:.0f}"
@@ -122,10 +183,10 @@ class RiskLayer:
         cap_pct = (cfg.daily_loss_caps or {}).get(strategy, cfg.max_daily_loss_pct)
         if cap_pct and cap_pct > 0:
             day_pnl = self.daily_pnl(strategy)
-            cap_dollars = self.equity * cap_pct
+            cap_dollars = base * cap_pct
             if day_pnl <= -cap_dollars:
                 return RiskCheck.deny(
                     f"Daily loss cap for {strategy}: ${day_pnl:,.0f} today "
-                    f"(cap -${cap_dollars:,.0f} = {cap_pct:.0%} of equity)"
+                    f"(cap -${cap_dollars:,.0f} = {cap_pct:.0%} of {self.base_name})"
                 )
         return RiskCheck.ok()

@@ -263,12 +263,14 @@ def main():
     account = broker.get_account()
     buying_power = float(account.get("buying_power", 0) or 0)
 
-    # Percentage limits that are meant to bound the account's risk are
-    # measured against EQUITY, not buying power: on this account buying power
-    # is 4x cash (paper multiplier), so a cap taken against it is 3.5x the
-    # intended size.
-    equity = float(account.get("equity") or account.get("portfolio_value") or buying_power)
-    risk = RiskLayer(RiskConfig(**config["risk"]), buying_power, equity=equity)
+    # Percentage limits are measured against EQUITY or CASH, never against
+    # buying power: on this account buying power is 4x cash (paper
+    # multiplier), so a cap taken against it is a lever, not a limit.
+    # If the broker gives us neither, the risk layer fails closed (no
+    # entries) rather than quietly falling back to margin.
+    equity = float(account.get("equity") or account.get("portfolio_value") or 0)
+    cash = float(account.get("cash") or 0)
+    risk = RiskLayer(RiskConfig(**config["risk"]), buying_power, equity=equity, cash=cash)
     journal = Journal(config["journal"]["path"])
 
     # Restore strategy tags for positions carried over from previous runs.
@@ -318,7 +320,14 @@ def main():
         return
 
     print(f"[trader] {datetime.now().isoformat()} tick start")
-    print(f"[trader] account buying_power=${buying_power:,.0f}")
+    print(f"[trader] account equity=${equity:,.0f} cash=${cash:,.0f} "
+          f"buying_power=${buying_power:,.0f}")
+    caps = risk.caps()
+    print(f"[trader] risk base: {caps['base_name']} ${caps['base_amount']:,.0f} "
+          f"(buying power is NOT used for caps)")
+    print(f"[trader] caps: max exposure ${caps['max_total_exposure']:,.0f} | "
+          f"strategy budget ${caps['strategy_budget']:,.0f} | "
+          f"sector cap ${caps['sector_cap']:,.0f}")
     print(f"[trader] {len(registry.positions)} positions open, ${registry.total_exposure():,.0f} exposure")
     print(f"[trader] {len(strategies)} strategies loaded: {[s.name for s in strategies]}")
 

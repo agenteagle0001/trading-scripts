@@ -120,10 +120,19 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
 - [x] **Fix 5 - journal reconciliation.** Rows carry the broker's fill;
       `scripts/reconcile_journal.py` rewrote 16 rows. Journal now says
       +$958.94 (6W/10L) where it said +$943.74 (7/9).
-- [ ] **Captain decision - the risk layer's other percentage limits still use
-      buying power, not equity.** Buying power is 4x cash on this paper account,
-      so the exposure cap reads as $50,423 against $24,273 of equity. Left alone
-      pending sign-off.
+- [x] **DECIDED 2026-12-11: the risk layer measures against equity/cash, not
+      buying power.** `risk.base: equity` (configurable to `cash`). Buying power is
+      4x cash on this paper account, so a percentage of it was never a limit:
+      max exposure read as $50,423 against $24,273 of equity. Now $14,586 /
+      $6,077 / $7,293. Buying power is not an allowed base (it raises), and a
+      missing base fails CLOSED instead of falling back to margin.
+- [ ] **Captain decision - rsi_stock now sits OVER its own budget.** The book is
+      $9,698 (DIS $5,137 + MU $4,562) against a $6,077 equity-based budget, so
+      new stock entries are denied until it shrinks. The strategy's own sizing
+      (`position_size_dollars: 5000`, `max_positions: 5` = $25,000) never fit
+      the $6,077 budget. Coherent fix: `position_size_dollars: 3000` +
+      `max_positions: 2` (=$6,000), which also makes a 4% stop $120 against
+      the $486/day cap. Needs a yes/no.
 
 > Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
 

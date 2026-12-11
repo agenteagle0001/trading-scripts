@@ -459,5 +459,41 @@ message at all. A separate `failureAlert` route was set through the CLI
 failure: Telegram received "Automation hourly-bullish-scan failed ...".
 The agent automations tool cannot set this — its update patch has no
 `failureDestination` and it refuses command-payload jobs.
+## 2026-12-11 ~16:55 CT - Main session: the risk layer measures against equity, not margin <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+The Captain's call: the risk layer must measure against cash/equity, not
+buying power. On this paper account buying power is 4x cash (multiplier 4),
+so every percentage cap was a percentage of a LEVER.
+
+| Cap | Old (buying power $85,600) | New (equity $24,309) |
+|---|---|---|
+| max total exposure (60%) | $51,360 | **$14,586** |
+| per-strategy budget (25%) | $21,400 | **$6,077** |
+| sector cap (30%) | $25,680 | **$7,293** |
+| daily loss (2%) | $1,712 | **$486** |
+
+**Implementation:** `risk.base: equity` in config (settable to `cash`).
+Buying power is not an allowed base - the config rejects it. A missing base
+(equity and cash both unavailable) fails CLOSED: no entries, with the reason
+on the tick log, instead of quietly falling back to margin. The daily loss
+cap follows the same base. The intraday runner already used equity and was
+left alone.
+
+**Consequence to decide on:** rsi_stock's book is $9,698 (DIS $5,137 + MU
+$4,562) against the new $6,077 budget, so **new stock entries are denied**
+until it shrinks. The strategy's own sizing (`position_size_dollars: 5000`,
+`max_positions: 5` = $25,000) never fitted that budget - it only looked
+like it did because the budget was measured against margin. Coherent fix:
+`position_size_dollars: 3000` + `max_positions: 2` (=$6,000), which also
+makes a 4% stop $120 against the $486/day cap.
+
+**Tests:** new `test_risk_base.py` (9 checks: the caps are equity-based,
+buying power moves nothing, cash works, buying power is rejected, a missing
+base fails closed, the daily cap follows the base, the trader passes both
+numbers, the config picks the base). `test_risk_exposure.py` updated: its
+2026-12-01 replay now shows the basket was denied from the FIRST proposal -
+the old code allowed a $24,658 basket on a $24,583 account. 12/12 test
+scripts pass.
+
 
 
