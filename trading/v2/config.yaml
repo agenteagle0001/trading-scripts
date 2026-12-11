@@ -97,8 +97,12 @@ strategies:
       stop_loss: 0.04             # fallback fixed SL (rarely hit now)
       take_profit: 0.08
       trail_pct: 0.04             # exit if price drops 4% from peak since entry (best risk-adjusted in sweep)
-      max_positions: 5
-      position_size_dollars: 5000
+      # Sized to FIT the equity-based budget (25% of a ~$24.3k equity =
+      # $6,077): 2 x $3,000 = $6,000. At $5,000 x 5 the strategy could hold
+      # $25,000 against a $6,077 budget - it only looked like it fit because
+      # the budget was measured against buying power. Set 2026-12-11.
+      max_positions: 2
+      position_size_dollars: 3000
       # Post-loss guards (fixes 1 and 2, 2026-12-11). The trader reads these
       # off the strategy; the journal lookup lives in the trader because the
       # journal is the only thing that knows when a symbol last failed.

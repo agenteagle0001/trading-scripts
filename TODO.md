@@ -126,13 +126,16 @@ silently ignored). Fixed 11/23. See "2026-11-23" under Done.
       max exposure read as $50,423 against $24,273 of equity. Now $14,586 /
       $6,077 / $7,293. Buying power is not an allowed base (it raises), and a
       missing base fails CLOSED instead of falling back to margin.
-- [ ] **Captain decision - rsi_stock now sits OVER its own budget.** The book is
-      $9,698 (DIS $5,137 + MU $4,562) against a $6,077 equity-based budget, so
-      new stock entries are denied until it shrinks. The strategy's own sizing
-      (`position_size_dollars: 5000`, `max_positions: 5` = $25,000) never fit
-      the $6,077 budget. Coherent fix: `position_size_dollars: 3000` +
-      `max_positions: 2` (=$6,000), which also makes a 4% stop $120 against
-      the $486/day cap. Needs a yes/no.
+- [x] **DECIDED 2026-12-11: rsi_stock sizing lowered to fit its budget.**
+      `position_size_dollars: 5000 -> 3000`, `max_positions: 5 -> 2` (=$6,000 vs
+      the $6,081 equity-based budget). A 4% stop is now $120 against the
+      $486/day cap. `scripts/test_position_sizing_coherence.py` pins the
+      relationship so the two numbers cannot drift apart again.
+- [ ] **Note - rsi_stock stays frozen until DIS or MU exits.** The existing book
+      ($9,711, sized at the old $5,000) is over the $6,081 budget, so new
+      entries are denied until the book drops below $3,081. Both positions are
+      green (DIS +$195, MU +$79), so an exit should open the slot on its own.
+      Trimming to free capacity sooner is a trade and needs explicit approval.
 
 > Tracked in OpenClaw goal `00d01e97-0b58-4172-8415-5163513b8e54` — survives context resets.
 

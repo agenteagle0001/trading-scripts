@@ -80,8 +80,11 @@ class RSIStockStrategy(Strategy):
         stop_loss: float = 0.04,
         take_profit: float = 0.08,
         trail_pct: float = 0.05,
-        max_positions: int = 5,
-        position_size_dollars: float = 5000.0,
+        # Defaults mirror config.yaml: sized to fit the equity-based
+        # per-strategy budget (2 x $3,000 = $6,000 <= $6,077 on a ~$24.3k
+        # equity account). Changed 2026-12-11 from 5 x $5,000.
+        max_positions: int = 2,
+        position_size_dollars: float = 3000.0,
         # 2026-12-11: post-loss guards (fixes 1 and 2). The trader reads these
         # off the strategy; the journal lookup lives there because the
         # journal is the only thing that knows when a symbol last failed.

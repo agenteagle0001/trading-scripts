@@ -459,6 +459,37 @@ message at all. A separate `failureAlert` route was set through the CLI
 failure: Telegram received "Automation hourly-bullish-scan failed ...".
 The agent automations tool cannot set this — its update patch has no
 `failureDestination` and it refuses command-payload jobs.
+## 2026-12-11 ~17:00 CT - Main session: rsi_stock sized to fit its own budget <!-- project: github.com/agenteagle0001/trading-scripts -->
+
+Captain approved the lower position size. `position_size_dollars: 5000 -> 3000`
+and `max_positions: 5 -> 2`, so the strategy's capacity is $6,000 against the
+$6,081 equity-based budget (25% of a $24.3k equity account).
+
+**Why this had to move with the base change.** The budget and the sizing were
+two numbers that never agreed: 5 x $5,000 = $25,000 of capacity against a
+$6,077 budget. They only looked compatible because the budget was measured
+against buying power ($21,400). Rebased onto equity, the strategy could hold
+four times its budget, and the risk layer would have said no only after the
+book was already 2.4x over.
+
+**Coherence now:** a 4% stop is $120 against the $486/day loss cap (two full
+stops = $240), so the daily cap binds before a third stop instead of after
+five. Below $24,000 of equity the budget binds first and the strategy holds
+one position — the budget doing its job.
+
+**New:** `scripts/test_position_sizing_coherence.py` pins that the strategy's
+max book fits the budget, that the strategy's CLASS DEFAULTS match
+config.yaml (a default that disagrees with the config is how the mismatch
+hides), that a position's risk fits the daily cap, and that sizing never
+exceeds the position size. 13/13 test scripts pass.
+
+**State to be aware of:** rsi_stock's existing book is $9,711 (DIS $5,146 +
+MU $4,562, both sized at the old $5,000) against a $6,081 budget, so
+**new stock entries stay denied until that book drops below $3,081** - i.e.
+until DIS or MU exits. Both are green (DIS +$195, MU +$79), so a TP/SL/trail
+exit should open the slot on its own. Trimming to free capacity sooner is a
+trade and needs explicit approval.
+
 ## 2026-12-11 ~16:55 CT - Main session: the risk layer measures against equity, not margin <!-- project: github.com/agenteagle0001/trading-scripts -->
 
 The Captain's call: the risk layer must measure against cash/equity, not

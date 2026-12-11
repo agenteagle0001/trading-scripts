@@ -399,6 +399,13 @@ a $6,077 budget, so new stock entries are denied until it shrinks. The
 strategy's own sizing ($5,000 x 5 positions = $25,000) never fit the budget
 — under the old buying-power base it fit by accident.
 
+**Resolved the same evening:** sizing lowered to `position_size_dollars:
+3000` + `max_positions: 2` (=$6,000 vs a $6,081 budget), and
+`scripts/test_position_sizing_coherence.py` now pins that the strategy's
+capacity fits the risk layer's budget, and that the strategy's class
+defaults match config.yaml. **A default that disagrees with the config is
+how this mismatch hides in the first place.**
+
 **Rule:** a percentage cap measured against margin is not a limit; the broker
 will always offer more. Tightening the base is not free: it can block the
 strategy it was meant to protect. Check the live book against the new caps
