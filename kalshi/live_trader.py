@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Live trading - uses V2 ML model with BTC momentum signals"""
+import argparse
 import sys
 import time
 
@@ -176,6 +177,8 @@ def log_market_snapshot(ticker, signals, traded=False):
         "kraken_depth_ratio": signals.get("kraken_depth_ratio", 1.0),
         "kalshi_yes_spread": signals.get("kalshi_yes_spread", 0),
         "kalshi_yes_depth_ratio": signals.get("kalshi_yes_depth_ratio", 1.0),
+        "yes_bid": signals.get("yes_bid"),
+        "yes_ask": signals.get("yes_ask"),
     }
     h["snapshots"].append(snapshot)
     save_history(h)
@@ -498,43 +501,91 @@ def compute_contract_count(price, max_loss=MAX_LOSS_PER_TRADE):
     return max(1, round(max_loss / price))
 
 
+# ─── Order-Submission Safety Boundary ─────────────────────────────────────────
+_LOG_ONLY_ACTIVE = False
+
+
+def _submit_order_guarded(ticker, direction, price, price_ranges=None,
+                          yes_bid=None, yes_ask=None, payload=None,
+                          log_only=False):
+    """Hard safety guard at the order-submission boundary.
+
+    In --log-only mode, this refuses to call execute_trade under any
+    circumstance, even if every upstream filter passed.
+    """
+    if log_only or _LOG_ONLY_ACTIVE:
+        raise RuntimeError(
+            "Safety guard blocked order submission: live_trader is running in --log-only mode"
+        )
+    return execute_trade(
+        ticker, direction, price, price_ranges, yes_bid, yes_ask, payload=payload
+    )
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Kalshi KXBTC15M trader (supports --log-only to collect signals without trading)"
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single cycle and exit (default behavior; kept for cron compatibility)",
+    )
+    parser.add_argument(
+        "--log-only",
+        action="store_true",
+        help="Fetch markets/orderbook and log signals + history, but NEVER submit orders",
+    )
+    return parser.parse_args(argv)
+
+
 # ─── Main Trading Loop ────────────────────────────────────────────────────────
 
-def main():
-    print(f"=== LIVE TRADING === {datetime.now().strftime('%H:%M')}")
+def main(argv=None, log_only=None):
+    global _LOG_ONLY_ACTIVE
+    if log_only is None:
+        args = parse_args(argv)
+        log_only = bool(args.log_only)
+    else:
+        log_only = bool(log_only)
+
+    _LOG_ONLY_ACTIVE = log_only
+    mode_banner = "LOG-ONLY (NO ORDERS)" if log_only else "LIVE TRADING"
+    print(f"=== {mode_banner} === {datetime.now().strftime('%H:%M')}")
 
     resolve_trades()
     check_market_resolutions()
 
-    # ── Daily loss cap ──────────────────────────────────────────────────────
-    hit, realized, pending = daily_loss_cap_hit()
-    if hit:
-        print(f"[CAP] Daily loss cap hit: realized ${realized:+.2f}, pending ${pending:.2f} "
-              f"-> no new entries today (cap -${DAILY_LOSS_CAP:.2f})")
-        return
-
-    # Check for stale position cleanup
-    position = get_position()
-    if position and position.get("ticker"):
-        stored_ticker = position['ticker']
-        import re
-        m = re.search(r'-(\d{2})(\w{3})(\d{2})', stored_ticker)
-        if m:
-            yy, mon, dd = m.group(1), m.group(2), m.group(3)
-            months = {'JAN':1,'FEB':2,'MAR':3,'APR':4,'MAY':5,'JUN':6,'JUL':7,'AUG':8,'SEP':9,'OCT':10,'NOV':11,'DEC':12}
-            try:
-                stored_dt = datetime(int("20"+yy), months[mon.upper()], int(dd))
-                if stored_dt.date() < datetime.now().date():
-                    print(f"Stale position from {stored_ticker} ({stored_dt.date()}), clearing")
-                    save_state({"last_market": None, "entry_price": None, "position": None, "entry_time": None})
-                    position = None
-                else:
-                    print(f"Already in position: {stored_ticker}")
-                    return
-            except:
-                pass
-        if position and position.get("ticker"):
+    if not log_only:
+        # ── Daily loss cap ──────────────────────────────────────────────────
+        hit, realized, pending = daily_loss_cap_hit()
+        if hit:
+            print(f"[CAP] Daily loss cap hit: realized ${realized:+.2f}, pending ${pending:.2f} "
+                  f"-> no new entries today (cap -${DAILY_LOSS_CAP:.2f})")
             return
+
+        # Check for stale position cleanup
+        position = get_position()
+        if position and position.get("ticker"):
+            stored_ticker = position['ticker']
+            import re
+            m = re.search(r'-(\d{2})(\w{3})(\d{2})', stored_ticker)
+            if m:
+                yy, mon, dd = m.group(1), m.group(2), m.group(3)
+                months = {'JAN':1,'FEB':2,'MAR':3,'APR':4,'MAY':5,'JUN':6,'JUL':7,'AUG':8,'SEP':9,'OCT':10,'NOV':11,'DEC':12}
+                try:
+                    stored_dt = datetime(int("20"+yy), months[mon.upper()], int(dd))
+                    if stored_dt.date() < datetime.now().date():
+                        print(f"Stale position from {stored_ticker} ({stored_dt.date()}), clearing")
+                        save_state({"last_market": None, "entry_price": None, "position": None, "entry_time": None})
+                        position = None
+                    else:
+                        print(f"Already in position: {stored_ticker}")
+                        return
+                except:
+                    pass
+            if position and position.get("ticker"):
+                return
 
     # Get all signals
     signals = get_all_signals()
@@ -550,7 +601,8 @@ def main():
     # OFI display
     ofi = signals.get("kraken_ofi", 0)
     depth = signals.get("kalshi_yes_depth_ratio", 1.0)
-    print(f"Order book: Kraken OFI={ofi:+.2f}, Kalshi depth ratio={depth:.2f}")
+    spread = signals.get("kalshi_yes_spread", 0.0)
+    print(f"Order book: Kraken OFI={ofi:+.2f}, Kalshi depth ratio={depth:.2f}, YES spread=${spread:.4f}")
 
     # Log snapshot (always — for training data)
     log_market_snapshot(signals['ticker'], signals, traded=False)
@@ -558,6 +610,12 @@ def main():
     # Entry decision
     trade, reason, direction = get_entry_decision(signals, ml_direction, ml_confidence)
     print(f"Decision: {reason}")
+
+    if log_only:
+        print(f"[LOG-ONLY] Signal & orderbook logged for {signals['ticker']} "
+              f"(yes_bid=${signals.get('yes_bid', 0):.4f}, yes_ask=${signals.get('yes_ask', 0):.4f}, "
+              f"spread=${spread:.4f}); order placement skipped.")
+        return
 
     if not trade or direction is None:
         return
@@ -581,11 +639,12 @@ def main():
     print(f"Contracts: {count} | Max loss: ${max_loss_actual:.2f} | Win potential: ${win_potential:.2f}")
     print(f"Confidence: {ml_confidence:.0%} | Fair: {signals['fair']:.1%}")
 
-    # Execute
-    status, resp, count = execute_trade(signals['ticker'], direction, price,
-                                       signals.get('price_ranges'),
-                                       signals.get('yes_bid'), signals.get('yes_ask'),
-                                       payload=payload)
+    # Execute (via hard safety guard)
+    status, resp, count = _submit_order_guarded(
+        signals['ticker'], direction, price,
+        signals.get('price_ranges'),
+        signals.get('yes_bid'), signals.get('yes_ask'),
+        payload=payload, log_only=log_only)
     position_cost = exec_price * count
 
     print(f"Status: {status}")

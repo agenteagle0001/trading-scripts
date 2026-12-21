@@ -21,6 +21,10 @@ KEY_PATH = get_kalshi_key_path()
 MODEL_PATH = "/home/colton/.openclaw/workspace/kalshi/model.pkl"
 MODEL_V2_PATH = "/home/colton/.openclaw/workspace/kalshi/model_v2.pkl"
 TRAINING_LOG = "/home/colton/.openclaw/workspace/kalshi/ml_training_log.json"
+# Resolved/evicted training rows that rolled out of the 10,000-row live log.
+# Append-only JSONL so the rolling cap never silently discards history.
+TRAINING_ARCHIVE = "/home/colton/.openclaw/workspace/kalshi/ml_training_archive.jsonl"
+TRAINING_LOG_CAP = 10000
 STATE_FILE = "/home/colton/.openclaw/workspace/kalshi/executor_state.json"
 TRADE_LOG = "/home/colton/.openclaw/workspace/kalshi/trade_log.json"
 
@@ -374,9 +378,66 @@ def get_kraken_ofi():
         return {"ofi": 0, "depth_ratio": 1.0, "mid": 0, "spread_bps": 0,
                 "cum_bid": 0, "cum_ask": 0, "best_bid": 0, "best_ask": 0}
 
+def parse_kalshi_orderbook(ob):
+    """Parse Kalshi orderbook_fp payload into true best bid, implied best ask, spread, and depth.
+
+    Kalshi's orderbook returns bid ladders only:
+      - yes_dollars: YES bid levels [price, qty] -> best YES bid = max(price)
+      - no_dollars:  NO bid levels  [price, qty] -> best NO bid  = max(price)
+    In binary contracts, a NO bid at p is equivalent to a YES ask at (1.0 - p),
+    and a YES bid at q is equivalent to a NO ask at (1.0 - q).
+    """
+    ob = ob or {}
+    yes_ladder = ob.get("yes_dollars") or []
+    no_ladder = ob.get("no_dollars") or []
+
+    def parse_ladder(ladder):
+        levels = {}
+        for item in ladder:
+            try:
+                price = float(item[0])
+                qty = float(item[1])
+                if qty <= 0:
+                    continue
+                levels[price] = levels.get(price, 0.0) + qty
+            except Exception:
+                pass
+        return levels
+
+    yes_books = parse_ladder(yes_ladder)
+    no_books = parse_ladder(no_ladder)
+
+    yes_bid = max(yes_books.keys()) if yes_books else 0.0
+    no_bid = max(no_books.keys()) if no_books else 0.0
+
+    # Implied best asks from opposing side's best bid
+    yes_ask = round(1.0 - no_bid, 6) if no_books else 1.0
+    no_ask = round(1.0 - yes_bid, 6) if yes_books else 1.0
+
+    yes_spread = max(0.0, round(yes_ask - yes_bid, 6))
+    no_spread = max(0.0, round(no_ask - no_bid, 6))
+
+    total_yes = sum(yes_books.values())
+    total_no = sum(no_books.values())
+    yes_depth_ratio = safe_ratio(total_yes, total_no)
+
+    return {
+        "yes_spread": yes_spread,
+        "no_spread": no_spread,
+        "yes_depth_ratio": yes_depth_ratio,
+        "total_yes_depth": total_yes,
+        "total_no_depth": total_no,
+        "yes_bid": yes_bid,
+        "yes_ask": yes_ask,
+        "no_bid": no_bid,
+        "no_ask": no_ask,
+    }
+
+
 def get_kalshi_orderbook(ticker):
     """Get Kalshi contract orderbook - YES/NO ladder and spread.
-    Returns dict with yes_spread, no_spread, yes_depth_ratio, total_yes_depth, total_no_depth.
+    Returns dict with yes_spread, no_spread, yes_depth_ratio, total_yes_depth, total_no_depth,
+    yes_bid, yes_ask, no_bid, no_ask.
     """
     try:
         r = requests.get(
@@ -384,50 +445,11 @@ def get_kalshi_orderbook(ticker):
             timeout=8
         )
         ob = r.json().get("orderbook_fp", {})
-        yes_ladder = ob.get("yes_dollars", [])
-        no_ladder = ob.get("no_dollars", [])
-
-        def parse_ladder(ladder):
-            levels = {}
-            for price_str, qty_str in ladder:
-                try:
-                    price = float(price_str)
-                    qty = float(qty_str)
-                    levels[price] = levels.get(price, 0) + qty
-                except:
-                    pass
-            return levels
-
-        yes_books = parse_ladder(yes_ladder)
-        no_books = parse_ladder(no_ladder)
-
-        yes_prices = sorted(yes_books.keys())
-        no_prices = sorted(no_books.keys())
-
-        yes_bid = yes_prices[0] if yes_prices else 0
-        yes_ask = yes_prices[-1] if len(yes_prices) > 1 else (yes_prices[0] if yes_prices else 0)
-        no_bid = no_prices[0] if no_prices else 0
-        no_ask = no_prices[-1] if len(no_prices) > 1 else (no_prices[0] if no_prices else 0)
-
-        yes_spread = (yes_ask - yes_bid) if yes_ask > yes_bid else 0
-        no_spread = (no_ask - no_bid) if no_ask > no_bid else 0
-
-        total_yes = sum(yes_books.values())
-        total_no = sum(no_books.values())
-        yes_depth_ratio = safe_ratio(total_yes, total_no)
-
-        return {
-            "yes_spread": yes_spread,
-            "no_spread": no_spread,
-            "yes_depth_ratio": yes_depth_ratio,
-            "total_yes_depth": total_yes,
-            "total_no_depth": total_no,
-            "yes_bid": yes_bid,
-            "yes_ask": yes_ask,
-        }
+        return parse_kalshi_orderbook(ob)
     except Exception as e:
-        return {"yes_spread": 0, "no_spread": 0, "yes_depth_ratio": 1.0,
-                "total_yes_depth": 0, "total_no_depth": 0, "yes_bid": 0, "yes_ask": 0}
+        return {"yes_spread": 0.0, "no_spread": 0.0, "yes_depth_ratio": 1.0,
+                "total_yes_depth": 0.0, "total_no_depth": 0.0,
+                "yes_bid": 0.0, "yes_ask": 1.0, "no_bid": 0.0, "no_ask": 1.0}
 
 def compute_implied_vol(S, K, T, market_prob, r=RISK_FREE, guess=0.5):
     """Calculate IV from market price"""
@@ -468,6 +490,26 @@ def save_training_log(log):
     with open(TRAINING_LOG, "w") as f:
         json.dump(log, f, indent=2)
 
+def archive_evicted_signals(rows, archive_path=None):
+    """Append rows about to be evicted by the rolling cap to the archive (JSONL).
+
+    Returns True if the rows were safely archived (or there was nothing to
+    archive). Returns False on error so the caller can keep the rows instead
+    of discarding them.
+    """
+    if not rows:
+        return True
+    archive_path = archive_path or TRAINING_ARCHIVE
+    try:
+        with open(archive_path, "a") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+        return True
+    except Exception as e:
+        print(f"[WARN] training archive write failed, keeping rows in live log: {e}")
+        return False
+
+
 def log_signal(signal_data):
     """Log signal data for future model training"""
     log = load_training_log()
@@ -475,9 +517,12 @@ def log_signal(signal_data):
         "timestamp": datetime.now().isoformat(),
         **signal_data
     })
-    # Keep last 10000 entries
-    if len(log["signals"]) > 10000:
-        log["signals"] = log["signals"][-10000:]
+    # Keep last TRAINING_LOG_CAP entries, but archive whatever rolls off first
+    # (previously these rows, including resolved ones, were silently dropped).
+    if len(log["signals"]) > TRAINING_LOG_CAP:
+        evicted = log["signals"][:-TRAINING_LOG_CAP]
+        if archive_evicted_signals(evicted):
+            log["signals"] = log["signals"][-TRAINING_LOG_CAP:]
     save_training_log(log)
 
 def get_all_signals():
@@ -511,7 +556,21 @@ def get_all_signals():
                 print("[ERROR] All BTC fetch attempts failed, using fallback")
                 btc_price = 70000  # rough fallback
     
-    # Get current market with retry and empty-list guard
+    # --- Kraken / external market data FIRST (2026-12-21) ---
+    # Previously kalshi_prob was fetched here, ~4s BEFORE realized vol,
+    # momentum and OFI, which gave the Kraken features lookahead versus the
+    # logged Kalshi quote. All Kraken fetches now complete before the Kalshi
+    # market quote and orderbook are fetched, so yes_bid/yes_ask/kalshi_prob
+    # and kalshi_yes_spread are never older than the Kraken features.
+    vol = get_realized_vol()
+
+    # Get BTC momentum
+    momentum = get_btc_momentum()
+
+    # Kraken order flow imbalance (for ML training enrichment)
+    kraken_ofi = get_kraken_ofi()
+
+    # Get current Kalshi market (fresh quote) AFTER all Kraken fetches, with retry and empty-list guard
     market = None
     for attempt in range(3):
         try:
@@ -558,12 +617,8 @@ def get_all_signals():
     kalshi_prob = (yes_bid + yes_ask) / 2
     
     T = 15 / (365.25 * 24 * 4)
-    vol = get_realized_vol()
     fair_prob = compute_fair_prob(btc_price, strike, T, vol)
     mispricing = fair_prob - kalshi_prob
-    
-    # Get BTC momentum
-    momentum = get_btc_momentum()
     
     # V1 model prediction (old tautology model)
     try:
@@ -576,8 +631,7 @@ def get_all_signals():
     except:
         pred_v1, conf_v1 = 1, 0.5
     
-    # Get orderbook signals (for ML training enrichment — not yet in model)
-    kraken_ofi = get_kraken_ofi()
+    # Kalshi orderbook right after the fresh Kalshi quote (both after Kraken)
     kalshi_ob = get_kalshi_orderbook(ticker)
 
     # V2/V4 model prediction
@@ -633,6 +687,8 @@ def get_all_signals():
         "kraken_spread_bps": kraken_ofi["spread_bps"],
         "kalshi_yes_spread": kalshi_ob["yes_spread"],
         "kalshi_yes_depth_ratio": kalshi_ob["yes_depth_ratio"],
+        "yes_bid": yes_bid,
+        "yes_ask": yes_ask,
     })
     
     return {

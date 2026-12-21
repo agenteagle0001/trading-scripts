@@ -13,7 +13,8 @@
 0 0,12 * * * cd /home/colton/.openclaw/workspace && /usr/bin/python3 /home/colton/.openclaw/workspace/dashboard/scripts/fetch_data.py >> /home/colton/.openclaw/workspace/dashboard/log.txt 2>&1
 
 # --- Kalshi BTC trader (untouched, working well) ---
-*/5 * * * * cd /home/colton/.openclaw/workspace/kalshi && /usr/bin/python3 live_trader.py --once >> /home/colton/.openclaw/workspace/kalshi/trades.log 2>&1
+# LOG-ONLY 2026-12-21 (real-money Kalshi live trading PAUSED; logging signals/orderbook only via --log-only)
+*/5 * * * * cd /home/colton/.openclaw/workspace/kalshi && /usr/bin/python3 live_trader.py --once --log-only >> /home/colton/.openclaw/workspace/kalshi/trades.log 2>&1
 0 0 * * 1 cd /home/colton/.openclaw/workspace/kalshi && /usr/bin/python3 retrain_from_log.py >> /home/colton/.openclaw/workspace/kalshi/retrain.log 2>&1
 
 # --- Unified v2 trader (rsi_stock + vix_spread_matrix, 30-min ticks) ---
