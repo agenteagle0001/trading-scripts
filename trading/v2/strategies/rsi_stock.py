@@ -155,16 +155,19 @@ class RSIStockStrategy(Strategy):
 
         # Fixed stop-loss (from entry)
         if pl_pct <= -self.stop_loss:
-            return TradeProposal(position.symbol, abs(position.qty), "sell", "market", strategy=self.name)
+            return TradeProposal(position.symbol, abs(position.qty), "sell", "market",
+                                 strategy=self.name, reason="stop_loss")
         # Take-profit target
         if pl_pct >= self.take_profit:
-            return TradeProposal(position.symbol, abs(position.qty), "sell", "market", strategy=self.name)
+            return TradeProposal(position.symbol, abs(position.qty), "sell", "market",
+                                 strategy=self.name, reason="take_profit")
         # Trailing stop (from peak since entry)
         peak = position.peak_price or position.avg_entry_price
         if peak > 0:
             trail_loss = (current_price / peak) - 1
             if trail_loss <= -self.trail_pct:
-                return TradeProposal(position.symbol, abs(position.qty), "sell", "market", strategy=self.name)
+                return TradeProposal(position.symbol, abs(position.qty), "sell", "market",
+                                     strategy=self.name, reason="trailing_stop")
         return None
 
     def _scan(self) -> list:

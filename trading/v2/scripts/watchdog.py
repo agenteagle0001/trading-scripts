@@ -51,6 +51,18 @@ CRASH_PATTERNS = [
 ]
 
 
+def _heartbeat(status: str, detail: str, now: datetime) -> None:
+    """One timestamped line per run on stdout (cron appends it to
+    /tmp/v2_watchdog.log).
+
+    Before 2026-12-21 the watchdog printed nothing when healthy, so its log
+    had been empty since Dec 11 and "watchdog ran and found nothing wrong"
+    could not be told apart from "watchdog never ran". Timestamps are
+    Central time (the machine's local zone), written as naive local time.
+    """
+    print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')} CT] {status}: {detail}", flush=True)
+
+
 def main():
     now = datetime.now(CENTRAL)
     is_market_hours = (
@@ -68,12 +80,15 @@ def main():
                     f"CRITICAL (off-hours) at {now.isoformat()}: trader log is {age_h:.0f}h old. "
                     f"Cron is likely not firing. Check `crontab -l`."
                 )
+                _heartbeat("CRITICAL", f"off-hours, trader log is {age_h:.0f}h old", now)
                 return
         # Off-hours but log is recent — clear any CRONTAB_DRIFT alert only
         if ALERT.exists():
             content = ALERT.read_text()
             if "CRONTAB DRIFT" in content or "off-hours" in content:
                 ALERT.unlink(missing_ok=True)
+        _heartbeat("OK", "off-hours, trader log recent" if LOG.exists()
+                   else "off-hours, trader log missing", now)
         return
 
     # Market hours: check for crashes first (more urgent than staleness)
@@ -95,6 +110,7 @@ def main():
                     f"in last 100 log lines. Last log write {age_min:.0f}m ago. "
                     f"Sample patterns: {', '.join(p[:40] for p in crashes[:3])}"
                 )
+                _heartbeat("CRASHING", f"{crash_count} exception(s) in last 100 trader log lines", now)
                 return
         except Exception as e:
             pass
@@ -104,6 +120,7 @@ def main():
         _write_alert(
             f"CRITICAL at {now.isoformat()}: {LOG} does not exist — trader has never run?"
         )
+        _heartbeat("CRITICAL", f"{LOG} does not exist", now)
         return
 
     last_modified = datetime.fromtimestamp(LOG.stat().st_mtime, tz=CENTRAL)
@@ -114,12 +131,15 @@ def main():
             f"STALE at {now.isoformat()}: trader last ran {age_min:.0f}m ago "
             f"(threshold {STALE_THRESHOLD_MIN}m). Expected every 30m during market hours."
         )
+        _heartbeat("STALE", f"trader log last written {age_min:.0f}m ago "
+                   f"(threshold {STALE_THRESHOLD_MIN}m)", now)
     else:
         # Healthy — clear any non-CRON-DRIFT alert
         if ALERT.exists():
             content = ALERT.read_text()
             if "CRONTAB DRIFT" not in content:
                 ALERT.unlink(missing_ok=True)
+        _heartbeat("OK", f"trader log written {age_min:.0f}m ago, no crash signatures", now)
 
 
 def _write_alert(msg: str) -> None:

@@ -252,6 +252,49 @@ def load_strategies(config: dict, universe: dict) -> list:
     return strategies
 
 
+def _sync_entry_fills(journal, broker) -> int:
+    """Backfill the broker's fill price onto OPEN journal rows booked at the proposal price.
+
+    A market order's submit response usually comes back before the fill
+    (status pending_new / accepted, filled_avg_price null), so the entry path
+    records fill_source="proposal" and no entry_price. Nothing ever came back
+    for it: update_entry_fill() existed but no caller used it, so rows kept
+    the scanner's price. On 2026-12-21 both open rows (ORCL, MU) were still
+    "proposal". This runs once per tick and asks the broker for each such
+    row's entry order.
+
+    Only OPEN rows are touched; closed history is left to
+    scripts/reconcile_journal.py (report-only by default).
+    Returns the number of rows updated.
+    """
+    updated = 0
+    for t in journal.data.get("trades", []):
+        if t.get("status") != "open":
+            continue
+        if t.get("fill_source") == "broker" and t.get("entry_price"):
+            continue
+        order_id = t.get("order_id")
+        symbol = t.get("symbol")
+        if not order_id or not symbol:
+            continue
+        try:
+            order = broker.get_order(order_id)
+        except Exception as e:
+            print(f"[trader] WARN: could not read entry order {order_id} for {symbol}: {e}")
+            continue
+        if not isinstance(order, dict) or order.get("symbol", symbol) != symbol:
+            continue
+        price = _filled_price(order)
+        if not price:
+            continue  # not filled yet; try again next tick
+        qty = _filled_qty(order) or float(t.get("qty") or 0)
+        if journal.update_entry_fill(symbol, order_id, price, qty):
+            updated += 1
+            print(f"[trader] journal: {symbol} entry fill {price:.4f} x {qty:g} "
+                  f"(was {t.get('fill_source') or 'unset'})")
+    return updated
+
+
 def main():
     config_path = Path(__file__).parent / "config.yaml"
     config = yaml.safe_load(config_path.read_text())
@@ -272,6 +315,10 @@ def main():
     cash = float(account.get("cash") or 0)
     risk = RiskLayer(RiskConfig(**config["risk"]), buying_power, equity=equity, cash=cash)
     journal = Journal(config["journal"]["path"])
+
+    # Replace proposal prices with the broker's fills on open rows before
+    # anything below reads the journal.
+    _sync_entry_fills(journal, broker)
 
     # Restore strategy tags for positions carried over from previous runs.
     # The trader runs as a fresh process every 30 min via cron, so without this
@@ -366,7 +413,11 @@ def main():
                 if filled_qty and filled_qty < qty_closed:
                     qty_closed = filled_qty
                 pnl = (exit_price - pos.avg_entry_price) * qty_closed
-                journal.record_close(pos.symbol, exit_price, pnl, reason="EXIT",
+                # Record WHICH exit fired (stop_loss, take_profit,
+                # trailing_stop, ...) instead of a generic "EXIT", so exit
+                # behaviour can be analysed from the journal.
+                exit_reason = getattr(action, "reason", "") or "exit"
+                journal.record_close(pos.symbol, exit_price, pnl, reason=exit_reason,
                                      fill_source=fill_source,
                                      order_id=result.get("id", ""))
             break

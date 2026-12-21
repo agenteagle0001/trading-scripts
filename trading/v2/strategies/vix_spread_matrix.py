@@ -74,16 +74,24 @@ def _fetch_market_state() -> Optional[dict]:
 
 
 def _alpaca_get(path: str):
-    """GET from Alpaca paper API."""
+    """GET from Alpaca paper API. Failures are logged, not swallowed.
+
+    The old version returned None on any non-200 or exception without a
+    word, so the HTTP 422 from the bad expiration_date format looked
+    exactly like "no strikes today" and the strategy never traded.
+    """
     try:
         r = requests.get(
             f"https://paper-api.alpaca.markets{path}",
             headers=get_alpaca_headers(), timeout=15,
         )
         if r.status_code != 200:
+            print(f"[vix_spread_matrix] Alpaca GET {path} -> HTTP {r.status_code}: "
+                  f"{(r.text or '')[:200]}")
             return None
         return r.json()
-    except Exception:
+    except Exception as e:
+        print(f"[vix_spread_matrix] Alpaca GET {path} failed: {e}")
         return None
 
 
@@ -111,7 +119,13 @@ def _pick_strikes(spy_price, vix, is_credit, expiry_str=None):
             expiry_date = datetime.now().date() + timedelta(days=TARGET_DTE)
             while expiry_date.weekday() != 4:
                 expiry_date += timedelta(days=1)
-            expiry_str = expiry_date.strftime("%y%m%d")
+            # Alpaca's expiration_date filter wants YYYY-MM-DD. The old
+            # "%y%m%d" (YYMMDD, which is the OCC *symbol* format) got
+            # HTTP 422 on every call.
+            expiry_str = expiry_date.strftime("%Y-%m-%d")
+        elif len(expiry_str) == 6 and expiry_str.isdigit():
+            # A caller passing the OCC-style YYMMDD gets converted too.
+            expiry_str = f"20{expiry_str[:2]}-{expiry_str[2:4]}-{expiry_str[4:]}"
 
         opt_type = "put" if is_credit else "call"
         chain = _alpaca_get(
@@ -121,6 +135,13 @@ def _pick_strikes(spy_price, vix, is_credit, expiry_str=None):
         if not chain:
             return None
 
+        # /v2/options/contracts returns {"option_contracts": [...], ...}.
+        if isinstance(chain, dict):
+            chain = chain.get("option_contracts") or []
+        if not chain:
+            print("[vix_spread_matrix] no SPY option contracts for "
+                  f"expiration_date={expiry_str} type={opt_type}")
+            return None
         symbols = [c["symbol"] for c in chain]
         snapshots = _alpaca_get_snapshots(symbols)
         if not snapshots:
@@ -158,7 +179,8 @@ def _pick_strikes(spy_price, vix, is_credit, expiry_str=None):
             "long_strike": long_strike,
             "credit_estimate": credit_est if is_credit else -credit_est * 0.8,
         }
-    except Exception:
+    except Exception as e:
+        print(f"[vix_spread_matrix] _pick_strikes failed: {e}")
         return None
 
 

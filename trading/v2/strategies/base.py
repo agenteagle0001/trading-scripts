@@ -24,6 +24,10 @@ class TradeProposal:
     # against the budget in the wrong unit. Set this to qty * price.
     # None means "unknown" and the caller falls back to its own estimate.
     notional: Optional[float] = None
+    # Why this proposal exits a position (stop_loss, take_profit,
+    # trailing_stop, ...). Set by manage(); the trader journals it as
+    # exit_reason. Empty on entry proposals. Not sent to the broker.
+    reason: str = ""
 
     def to_order(self):
         from core.broker import Order

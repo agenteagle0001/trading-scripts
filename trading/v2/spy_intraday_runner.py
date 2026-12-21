@@ -289,6 +289,17 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev, now: datetime = None)
             log(f"  ERROR submitting EOD order: {e}")
             save_state(state)
             return
+        # Book the realized P&L so the 1% daily loss cap sees EOD exits.
+        # Before this, the EOD path cleared the position without touching
+        # realized_pnl_today, so a losing close at the bell never counted
+        # against the cap. The price is the last 5-min close (a mark, the
+        # same basis the regular exits use); the fill is not known yet.
+        if state.entry_price > 0 and state.qty:
+            direction = 1 if state.side == "long" else -1
+            eod_pnl = (last_close - state.entry_price) * state.qty * direction
+            state.realized_pnl_today += eod_pnl
+            log(f"  EOD realized P&L {eod_pnl:+.2f} "
+                f"(today {state.realized_pnl_today:+.2f})")
         state.side = None
         state.qty = 0.0
         state.entry_price = 0.0
@@ -388,11 +399,24 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev, now: datetime = None)
         return
 
     notional = state.current_equity * strategy.position_pct
-    qty = round(notional / current_price, 2)
-    if qty < 0.01:
-        log("  position size too small, skipping")
-        save_state(state)
-        return
+    # Shorts must be whole shares: Alpaca rejects fractional short sales
+    # (HTTP 422), which is why 59 short entries were refused and retried
+    # every 5 minutes. Floor, so the order never exceeds the sized notional.
+    # Longs stay fractional (Alpaca accepts fractional buys; the open long
+    # on 2026-12-21 is 1.66 shares), so long sizing is unchanged.
+    if entry_side == "short":
+        qty = int(notional // current_price)
+        if qty < 1:
+            log(f"  short size rounds to {qty} whole shares "
+                f"(notional {notional:.2f} @ {current_price:.2f}) - skipping")
+            save_state(state)
+            return
+    else:
+        qty = round(notional / current_price, 2)
+        if qty < 0.01:
+            log("  position size too small, skipping")
+            save_state(state)
+            return
 
     if working:
         log(f"  ENTRY {entry_side}: a working order for SPY is already in flight "

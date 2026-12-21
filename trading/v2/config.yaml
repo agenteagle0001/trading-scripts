@@ -110,7 +110,12 @@ strategies:
       signal_change_epsilon: 0.5       # a re-entry must score at least 0.5 points off the losing entry's score
       signal_change_lookback_days: 30  # how far back the losing entry is compared
   vix_spread_matrix:
-    enabled: true                # paper-trading via Alpaca
+    # DISABLED 2026-12-21. The expiration_date format bug (YYMMDD -> 422) is
+    # fixed, but the strategy is not safe to run yet: it proposes only ONE
+    # leg of each spread, swaps puts/calls on the bear spreads, and the
+    # trader's fallback sizing (qty * 100) mis-sizes it. It needs a proper
+    # multi-leg redesign before it is enabled again.
+    enabled: false
     budget_pct: 25
     params:
       vix_high: 20.0              # VIX above → high-vol regime → sell premium
