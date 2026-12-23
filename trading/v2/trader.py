@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from datetime import datetime
+from typing import Optional
 from pathlib import Path
 
 import yaml
@@ -18,6 +19,7 @@ from core.options_filter import LiquidityCheck, OptionLiquidityConfig, check_opt
 from core.positions import PositionRegistry
 from core.risk import RiskConfig, RiskLayer
 from core.session import CENTRAL, in_session, session_window
+from core.skip_list import load_active_skip_list, resolve_skip_list_path
 from core.universe import filter_by_strategy, load_universe, sector_for
 from strategies.base import Strategy
 
@@ -463,6 +465,28 @@ def _sync_exit_fills(journal, broker, now=None) -> int:
     return updated
 
 
+def _skip_list_block(prop, active_skips, registry) -> Optional[dict]:
+    """The active skip-list entry blocking this proposal, or None.
+
+    Only proposals that OPEN or ADD to a position are blocked. A proposal
+    that reduces or closes an existing position (sell against a long, buy
+    against a short) is an exit and is never blocked. Exits from
+    strat.manage() do not pass through here at all.
+    """
+    if not active_skips:
+        return None
+    sym = str(getattr(prop, "symbol", "") or "").upper()
+    entry = active_skips.get(sym)
+    if entry is None:
+        return None
+    pos = registry.positions.get(prop.symbol) if registry is not None else None
+    if pos is not None and pos.qty:
+        side = str(getattr(prop, "side", "") or "").lower()
+        if (pos.qty > 0 and side == "sell") or (pos.qty < 0 and side == "buy"):
+            return None
+    return entry
+
+
 def main():
     config_path = Path(__file__).parent / "config.yaml"
     config = yaml.safe_load(config_path.read_text())
@@ -615,6 +639,17 @@ def main():
     if open_symbols:
         print(f"[trader] open orders pending: {sorted(open_symbols)}")
 
+    # Skip list (earnings / news / manual blocks). Loaded once per tick.
+    # Fail-open: a missing, empty or malformed file means no skips.
+    try:
+        skip_path = resolve_skip_list_path(config, Path(__file__).parent)
+        active_skips = load_active_skip_list(skip_path)
+    except Exception as e:
+        print(f"[trader] WARN: skip list unavailable ({e}) — no symbols skipped")
+        active_skips = {}
+    if active_skips:
+        print(f"[trader] skip list active: {sorted(active_skips)}")
+
     tick_exposure = _TickExposure()
 
     for strat in strategies:
@@ -622,6 +657,14 @@ def main():
         if not proposals:
             _log_cap_block(strat, registry)
         for prop in proposals:
+            # Skip list: no NEW entries in a symbol blocked for earnings,
+            # news or manually. Exits are handled above and never checked.
+            skip = _skip_list_block(prop, active_skips, registry)
+            if skip:
+                print(f"[trader] SKIP_LIST: blocking new entry for {prop.symbol} "
+                      f"({skip.get('source', '?')}: {skip.get('reason', '')}, "
+                      f"expires {skip.get('expires_at', 'never')}) [{strat.name}]")
+                continue
             # Post-loss cooldown + unchanged-signal gate (fixes 1 and 2).
             # A symbol that just failed must not be re-bought on the same
             # signal: MU was re-entered 30 minutes after its stop-out, with

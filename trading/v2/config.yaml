@@ -148,3 +148,12 @@ schedule:
 
 journal:
   path: /home/colton/.openclaw/workspace/trading/v2/journal.json
+
+# Skip list (added 2026-12-23). Symbols listed in this file get NO new entries
+# until their expires_at; exits are never blocked. Earnings entries are written
+# by scripts/update_earnings_skip_list.py (weekdays 07:45 CT). A missing or
+# malformed file means no skips (fail-open).
+skip_list:
+  path: /home/colton/.openclaw/workspace/trading/v2/skip_list.json
+  earnings_days_before: 3        # block from this many trading days before earnings
+  earnings_days_after: 1         # ... through the end of this many trading days after

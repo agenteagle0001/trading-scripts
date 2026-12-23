@@ -43,3 +43,6 @@
 
 # --- Instagram background pool replenish (keeps unused pool >= 60) ---
 30 6 * * * cd /home/colton/.openclaw/workspace/instagram && /usr/bin/python3 background_fetch.py --auto 60 >> /home/colton/.openclaw/workspace/instagram/instagram.log 2>&1
+
+# Earnings skip list for Alpaca v2 (added 2026-12-23): blocks new entries 3 trading days before through 1 trading day after earnings
+45 7 * * 1-5 cd /home/colton/.openclaw/workspace/trading/v2 && /usr/bin/python3 scripts/update_earnings_skip_list.py >> /tmp/earnings_skip_list.log 2>&1
