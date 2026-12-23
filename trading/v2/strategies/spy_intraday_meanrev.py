@@ -27,6 +27,12 @@ class IntradayState:
     trades_today: int = 0
     entry_bar_count: int = 0
     current_equity: float = 0.0
+    # Fill tracking (2026-12-22 exit-fill fix). entry_order_id is the order
+    # that opened the current position; pending_fills holds trades whose P&L
+    # was booked from quotes because a fill was not known yet, so a later
+    # tick can correct realized_pnl_today from the broker's fills.
+    entry_order_id: str = ""
+    pending_fills: list = None
 
     def to_dict(self) -> dict:
         return self.__dict__.copy()

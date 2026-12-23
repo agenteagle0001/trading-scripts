@@ -472,6 +472,286 @@ names = [s.name for s in loaded]
 check("the trader does not load vix_spread_matrix", "vix_spread_matrix" not in names, f"{names}")
 check("rsi_stock is still loaded", "rsi_stock" in names, f"{names}")
 
+print("\n== 7. exit fills: immediate fill on close, delayed fill backfilled later ==")
+from datetime import datetime as _dt, timedelta as _td
+
+trader.EXIT_FILL_POLL_DELAY = 0
+runner.FILL_POLL_DELAY = 0
+
+
+class PollBroker:
+    """get_order returns each queued body in turn, then repeats the last."""
+    def __init__(self, bodies):
+        self.bodies = list(bodies)
+        self.calls = 0
+
+    def get_order(self, oid):
+        self.calls += 1
+        return self.bodies.pop(0) if len(self.bodies) > 1 else self.bodies[0]
+
+
+PEND = {"id": "x1", "symbol": "MU", "status": "pending_new", "filled_avg_price": None, "filled_qty": "0"}
+FILLED = {"id": "x1", "symbol": "MU", "status": "filled", "filled_avg_price": "752.2067", "filled_qty": "3"}
+pb = PollBroker([PEND, PEND, FILLED])
+got = trader._await_fill(pb, PEND)
+check("polling finds a fill that lands after submit", trader._filled_price(got) == 752.2067, f"{got}")
+pb = PollBroker([PEND])
+got = trader._await_fill(pb, PEND, attempts=3)
+check("polling gives up and returns the unfilled order (mark fallback)",
+      trader._filled_price(got) is None and pb.calls == 3, f"calls {pb.calls}")
+check("an order already filled at submit is not polled",
+      trader._await_fill(PollBroker([PEND]), FILLED) is FILLED)
+try:
+    class Boom:
+        def get_order(self, oid):
+            raise RuntimeError("down")
+    got = trader._await_fill(Boom(), PEND)
+    check("a poll error falls back safely", got is PEND)
+except Exception as e:
+    check("a poll error falls back safely", False, repr(e))
+
+src_t = open(os.path.join(V2_DIR, "trader.py")).read()
+check("the trader exit path polls for the fill before booking",
+      "fill_order = _await_fill(broker, result)" in src_t)
+check("the trader exit path still records the exit order id",
+      'order_id=result.get("id", "")' in src_t)
+check("main() runs the exit-fill sync", "\n    _sync_exit_fills(journal, broker)\n" in src_t)
+
+# Simulate the close as the trader writes it when the fill is not in yet.
+now_naive = _dt.now()
+jp = os.path.join(tempfile.mkdtemp(), "journal.json")
+jx = Journal(jp)
+jx.data["trades"] = [
+    # long MU, booked at mark, exit order id recorded
+    {"symbol": "MU", "side": "buy", "status": "open", "qty": 3, "entry_price": 793.273333,
+     "fill_source": "broker", "order_id": "e-mu", "strategy": "rsi_stock",
+     "timestamp_open": (now_naive - _td(days=4)).isoformat()},
+    # short, booked at mark (side sell)
+    {"symbol": "SHRT", "side": "sell", "status": "open", "qty": 10, "entry_price": 50.0,
+     "fill_source": "broker", "order_id": "e-sh", "strategy": "rsi_stock",
+     "timestamp_open": (now_naive - _td(days=1)).isoformat()},
+    # long, mark, NO exit_order_id -> fallback matching
+    {"symbol": "NOID", "side": "buy", "status": "open", "qty": 2, "entry_price": 100.0,
+     "fill_source": "broker", "order_id": "e-noid", "strategy": "rsi_stock",
+     "timestamp_open": (now_naive - _td(days=2)).isoformat()},
+    # long, mark, exit not filled yet
+    {"symbol": "WAIT", "side": "buy", "status": "open", "qty": 1, "entry_price": 10.0,
+     "fill_source": "broker", "order_id": "e-wait", "strategy": "rsi_stock",
+     "timestamp_open": (now_naive - _td(days=1)).isoformat()},
+    # old mark row outside the lookback: left to reconcile_journal.py
+    {"symbol": "OLD", "side": "buy", "status": "closed", "qty": 1, "entry_price": 10.0,
+     "exit_price": 11.0, "exit_pnl": 1.0, "exit_fill_source": "mark", "exit_order_id": "x-old",
+     "timestamp_open": (now_naive - _td(days=40)).isoformat(),
+     "timestamp_close": (now_naive - _td(days=30)).isoformat()},
+    # already broker
+    {"symbol": "DONE", "side": "buy", "status": "closed", "qty": 1, "entry_price": 10.0,
+     "exit_price": 12.0, "exit_pnl": 2.0, "exit_fill_source": "broker", "exit_order_id": "x-done",
+     "timestamp_open": (now_naive - _td(days=2)).isoformat(),
+     "timestamp_close": (now_naive - _td(hours=1)).isoformat()},
+]
+jx._save()
+jx.record_close("MU", 752.2067, (752.2067 - 793.273333) * 3, reason="stop_loss",
+                fill_source="broker", order_id="x-mu")
+row = [t for t in jx.data["trades"] if t["symbol"] == "MU"][0]
+check("immediate exit fill is recorded on close with broker source",
+      row["exit_price"] == 752.2067 and row["exit_fill_source"] == "broker"
+      and row["exit_order_id"] == "x-mu" and row["exit_pnl"] == -123.20, f"{row}")
+
+# Re-open scenario for delayed fills: close at the mark.
+for sym, px, pnl, xid in [("SHRT", 49.0, 10.0, "x-sh"), ("NOID", 101.0, 2.0, ""),
+                          ("WAIT", 10.5, 0.5, "x-wait")]:
+    jx.record_close(sym, px, pnl, reason="exit", fill_source="mark", order_id=xid)
+# MU delayed case: reset MU to a mark booking like 12/22
+for t in jx.data["trades"]:
+    if t["symbol"] == "MU":
+        t.update(exit_price=759.05, exit_pnl=-102.67, exit_fill_source="mark")
+jx._save()
+
+
+def _utc(local):
+    return local.astimezone().isoformat()
+
+
+class ExitBroker:
+    def __init__(self):
+        self.lookups = []
+        self.orders = {
+            "x-mu": {"id": "x-mu", "symbol": "MU", "side": "sell", "status": "filled",
+                     "filled_avg_price": "752.2067", "filled_qty": "3"},
+            "x-sh": {"id": "x-sh", "symbol": "SHRT", "side": "buy", "status": "filled",
+                     "filled_avg_price": "48.5", "filled_qty": "10"},
+            "x-wait": {"id": "x-wait", "symbol": "WAIT", "side": "sell", "status": "accepted",
+                       "filled_avg_price": None, "filled_qty": "0"},
+            "x-old": {"id": "x-old", "symbol": "OLD", "side": "sell", "status": "filled",
+                      "filled_avg_price": "99", "filled_qty": "1"},
+            "x-done": {"id": "x-done", "symbol": "DONE", "side": "sell", "status": "filled",
+                       "filled_avg_price": "50", "filled_qty": "1"},
+        }
+        self.closed = list(self.orders.values()) + [
+            {"id": "e-noid", "symbol": "NOID", "side": "buy", "status": "filled",
+             "filled_avg_price": "100", "filled_qty": "2",
+             "submitted_at": _utc(now_naive - _td(days=2))},
+            {"id": "x-noid", "symbol": "NOID", "side": "sell", "status": "filled",
+             "filled_avg_price": "103.0", "filled_qty": "2",
+             "submitted_at": _utc(now_naive)},
+        ]
+
+    def get_order(self, oid):
+        self.lookups.append(oid)
+        return self.orders[oid]
+
+    def get_orders_paged(self, status="closed"):
+        return self.closed
+
+
+eb = ExitBroker()
+with contextlib.redirect_stdout(io.StringIO()):
+    n = trader._sync_exit_fills(jx, eb)
+rows = {t["symbol"]: t for t in json.loads(Path(jp).read_text())["trades"]}
+check("three delayed exits were backfilled (MU, SHRT, NOID)", n == 3, f"updated {n}")
+check("MU long: exit fill replaces the mark and P&L is recomputed",
+      rows["MU"]["exit_price"] == 752.2067 and rows["MU"]["exit_fill_source"] == "broker"
+      and rows["MU"]["exit_pnl"] == round((752.2067 - 793.273333) * 3, 2), f"{rows['MU']}")
+check("MU exit_qty recorded", rows["MU"].get("exit_qty") == 3.0, f"{rows['MU'].get('exit_qty')}")
+check("short: P&L uses (entry - exit) x qty",
+      rows["SHRT"]["exit_price"] == 48.5 and rows["SHRT"]["exit_pnl"] == 15.0, f"{rows['SHRT']}")
+check("fallback matching finds the exit when no exit_order_id was recorded",
+      rows["NOID"]["exit_price"] == 103.0 and rows["NOID"]["exit_pnl"] == 6.0
+      and rows["NOID"].get("exit_order_id") == "x-noid", f"{rows['NOID']}")
+check("an exit that has not filled stays at the mark for the next tick",
+      rows["WAIT"]["exit_fill_source"] == "mark" and rows["WAIT"]["exit_price"] == 10.5)
+check("a mark row older than the lookback is left alone",
+      rows["OLD"]["exit_price"] == 11.0 and "x-old" not in eb.lookups)
+check("a row already booked at the broker exit fill is not re-fetched",
+      rows["DONE"]["exit_price"] == 12.0 and "x-done" not in eb.lookups)
+stats = json.loads(Path(jp).read_text())["stats"]
+check("stats total_pnl is recomputed from the corrected rows",
+      abs(stats["total_pnl"] - sum(t.get("exit_pnl") or 0 for t in rows.values())) < 0.005, f"{stats}")
+with contextlib.redirect_stdout(io.StringIO()):
+    n2 = trader._sync_exit_fills(jx, eb)
+check("a second exit-fill pass updates nothing (idempotent)", n2 == 0, f"updated {n2}")
+eb.orders["x-wait"] = dict(eb.orders["x-wait"], status="filled", filled_avg_price="9.0", filled_qty="1")
+with contextlib.redirect_stdout(io.StringIO()):
+    n3 = trader._sync_exit_fills(jx, eb)
+rows = {t["symbol"]: t for t in json.loads(Path(jp).read_text())["trades"]}
+check("a later tick backfills the exit once it fills",
+      n3 == 1 and rows["WAIT"]["exit_price"] == 9.0 and rows["WAIT"]["exit_pnl"] == -1.0, f"{rows['WAIT']}")
+
+
+class ErrBroker(ExitBroker):
+    def get_order(self, oid):
+        raise RuntimeError("503")
+
+
+for t in jx.data["trades"]:
+    if t["symbol"] == "WAIT":
+        t["exit_fill_source"] = "mark"
+jx._save()
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        trader._sync_exit_fills(jx, ErrBroker())
+    check("an exit order lookup error is tolerated", True)
+except Exception as e:
+    check("an exit order lookup error is tolerated", False, repr(e))
+
+print("\n== 8. SPY intraday books P&L from broker fills ==")
+
+
+class FillBroker(FakeBroker):
+    """submit returns pending_new; get_order returns the fill right away."""
+    def __init__(self, fills=None, **kw):
+        super().__init__(**kw)
+        self.fills = fills or {}
+        self.ids = []
+
+    def submit_order(self, order):
+        res = super().submit_order(order)
+        if "id" in res:
+            self.ids.append(res["id"])
+        return res
+
+    def get_order(self, oid):
+        f = self.fills.get(oid)
+        if f is None:
+            return {"id": oid, "status": "accepted", "filled_avg_price": None}
+        return {"id": oid, "status": "filled", "filled_avg_price": str(f[0]), "filled_qty": str(f[1])}
+
+
+FLAT = pd.Series([100.0 + (i % 2) * 0.1 for i in range(60)])
+
+# Entry fill replaces the quote entry price.
+broker = FillBroker(fills={"order-1": (699.50, 1.71)}, equity=24000.0)
+st = run_tick(broker, IntradayState(date=TODAY, current_equity=24000.0), FALLING, MID_SESSION, price=700.0)
+check("an entry records the broker fill price, not the quote",
+      st.side == "long" and abs(st.entry_price - 699.50) < 1e-9 and st.entry_order_id == "",
+      f"side {st.side} entry {st.entry_price} oid {st.entry_order_id!r}")
+
+# Entry not filled yet: quote kept, order id remembered, next tick settles it.
+broker = FillBroker(equity=24000.0)
+st = run_tick(broker, IntradayState(date=TODAY, current_equity=24000.0), FALLING, MID_SESSION, price=700.0)
+check("an unfilled entry keeps the quote and remembers the order id",
+      abs(st.entry_price - 700.0) < 1e-9 and st.entry_order_id == "order-1",
+      f"entry {st.entry_price} oid {st.entry_order_id!r}")
+broker.fills["order-1"] = (699.8, 1.71)
+with contextlib.redirect_stdout(io.StringIO()):
+    st = runner.settle_pending_fills(broker, st)
+check("a later tick replaces the quote entry with the entry fill",
+      abs(st.entry_price - 699.8) < 1e-9 and st.entry_order_id == "", f"{st.entry_price}")
+
+# Long exit: entry fill 727.28, exit fill 728.00, qty 1.65 (12/22 long trade).
+broker = FillBroker(fills={"order-1": (728.00, 1.65)})
+state = IntradayState(date=TODAY, side="long", qty=1.65, entry_price=727.28, current_equity=24000.0)
+# force an exit: long with RSI >= 50 -> rsi_reverted_50
+st = run_tick(broker, state, RISING, MID_SESSION, price=727.89)
+check("a long exit books P&L from the exit fill",
+      len(broker.submitted) == 1 and abs(st.realized_pnl_today - (728.00 - 727.28) * 1.65) < 1e-6,
+      f"submitted {len(broker.submitted)} pnl {st.realized_pnl_today}")
+check("a fully filled exit leaves nothing pending", not st.pending_fills, f"{st.pending_fills}")
+
+# Short exit with delayed fills: booked from quotes, corrected next tick.
+broker = FillBroker()
+state = IntradayState(date=TODAY, side="short", qty=1.0, entry_price=727.67,
+                      current_equity=24000.0, entry_order_id="es")
+st = run_tick(broker, state, FALLING, MID_SESSION, price=727.23)
+booked = st.realized_pnl_today
+check("a short exit with no fill yet books the quote P&L and queues a correction",
+      abs(booked - (727.67 - 727.23)) < 1e-6 and len(st.pending_fills or []) == 1,
+      f"pnl {booked} pending {st.pending_fills}")
+xid = broker.ids[-1] if broker.ids else None
+broker.fills["es"] = (727.70, 1)
+broker.fills[xid] = (727.00, 1)
+with contextlib.redirect_stdout(io.StringIO()):
+    st = runner.settle_pending_fills(broker, st)
+check("the next tick corrects the short's P&L to the broker fills",
+      abs(st.realized_pnl_today - (727.70 - 727.00)) < 1e-6 and not st.pending_fills,
+      f"pnl {st.realized_pnl_today} pending {st.pending_fills}")
+with contextlib.redirect_stdout(io.StringIO()):
+    st = runner.settle_pending_fills(broker, st)
+check("settling again does not change P&L (idempotent)",
+      abs(st.realized_pnl_today - 0.70) < 1e-6, f"{st.realized_pnl_today}")
+
+# EOD exit uses the fill too.
+broker = FillBroker(fills={"order-1": (130.0, 2)})
+state = IntradayState(date=TODAY, side="long", qty=2.0, entry_price=100.0, current_equity=24000.0)
+st = run_tick(broker, state, FALLING, EOD_WINDOW, price=100.0)
+check("an EOD exit books P&L from the exit fill",
+      abs(st.realized_pnl_today - 60.0) < 1e-6, f"{st.realized_pnl_today}")
+
+# Pending trades from a previous day are dropped, not applied to today's P&L.
+st = IntradayState(date=TODAY, realized_pnl_today=1.0, pending_fills=[{
+    "date": (_TODAY - timedelta(days=1)).isoformat(), "side": "long", "qty": 1,
+    "entry_price": 1.0, "exit_price": 2.0, "entry_order_id": "", "exit_order_id": "z",
+    "entry_is_fill": True, "exit_is_fill": False, "booked_pnl": 1.0}])
+with contextlib.redirect_stdout(io.StringIO()):
+    st = runner.settle_pending_fills(FillBroker(fills={"z": (5.0, 1)}), st)
+check("a pending correction from a previous day is dropped",
+      st.realized_pnl_today == 1.0 and not st.pending_fills, f"{st.realized_pnl_today}")
+
+# Old state files without the new fields still load.
+old_state = IntradayState.from_dict({"date": TODAY, "side": None, "realized_pnl_today": 1.43})
+check("a state file written before the fix still loads",
+      old_state.entry_order_id == "" and old_state.pending_fills is None)
+
 print()
 if failures:
     print(f"FAILED ({len(failures)}): " + ", ".join(failures))

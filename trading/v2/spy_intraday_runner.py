@@ -9,6 +9,7 @@ Logs to /tmp/spy_intraday.log (set by cron's >> redirect).
 """
 import json
 import os
+import time
 import sys
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -175,6 +176,7 @@ def reconcile_state_with_broker(broker: Broker, state: IntradayState) -> Intrada
             state.entry_price = 0.0
             state.peak_price = 0.0
             state.trough_price = 0.0
+            state.entry_order_id = ""
         return state
 
     # Broker holds SPY — adopt if local state doesn't know about it
@@ -192,6 +194,153 @@ def reconcile_state_with_broker(broker: Broker, state: IntradayState) -> Intrada
     return state
 
 
+# Fill polling: market orders come back pending_new with filled_avg_price
+# null, so the submit response does not carry the fill. Poll briefly.
+FILL_POLL_ATTEMPTS = 5
+FILL_POLL_DELAY = 0.5
+
+
+def _order_fill_price(order) -> Optional[float]:
+    if not isinstance(order, dict):
+        return None
+    raw = order.get("filled_avg_price")
+    if raw in (None, "", "0", "0.0"):
+        return None
+    try:
+        return float(raw) or None
+    except (TypeError, ValueError):
+        return None
+
+
+def _order_fill_qty(order) -> Optional[float]:
+    if not isinstance(order, dict):
+        return None
+    try:
+        return float(order.get("filled_qty") or 0) or None
+    except (TypeError, ValueError):
+        return None
+
+
+def _await_fill(broker, order, attempts: int = None, delay: float = None):
+    """The order once filled, else the latest body seen. Never raises."""
+    attempts = FILL_POLL_ATTEMPTS if attempts is None else attempts
+    delay = FILL_POLL_DELAY if delay is None else delay
+    if _order_fill_price(order) or not isinstance(order, dict):
+        return order
+    oid = order.get("id")
+    if not oid or not hasattr(broker, "get_order"):
+        return order
+    latest = order
+    for _ in range(max(attempts, 0)):
+        if delay:
+            time.sleep(delay)
+        try:
+            body = broker.get_order(oid)
+        except Exception as e:
+            log(f"  WARN: could not poll order {oid}: {e}")
+            return latest
+        if isinstance(body, dict):
+            latest = body
+            if _order_fill_price(body) or body.get("status") in ("canceled", "expired", "rejected"):
+                return body
+    return latest
+
+
+def _lookup_fill(broker, order_id: str):
+    """(price, qty) of a filled order, or (None, None)."""
+    if not order_id or not hasattr(broker, "get_order"):
+        return None, None
+    try:
+        body = broker.get_order(order_id)
+    except Exception as e:
+        log(f"  WARN: could not read order {order_id}: {e}")
+        return None, None
+    return _order_fill_price(body), _order_fill_qty(body)
+
+
+def _book_trade(state: IntradayState, side: str, qty: float, entry_px: float,
+                exit_px: float, entry_order_id: str, exit_order, entry_is_fill: bool,
+                exit_is_fill: bool, label: str) -> None:
+    """Add a closed trade's P&L to realized_pnl_today.
+
+    Uses broker fills when known. When either leg is still a quote, the trade
+    is queued in pending_fills so settle_pending_fills() can replace the
+    booked amount with the fill-based amount on a later tick.
+    """
+    direction = 1 if side == "long" else -1
+    pnl = (exit_px - entry_px) * qty * direction
+    state.realized_pnl_today += pnl
+    basis = "fills" if (entry_is_fill and exit_is_fill) else "quotes"
+    log(f"  {label} realized P&L {pnl:+.2f} from {basis} "
+        f"(entry {entry_px:.4f} -> exit {exit_px:.4f} x {qty:g}; "
+        f"today {state.realized_pnl_today:+.2f})")
+    if not (entry_is_fill and exit_is_fill):
+        if state.pending_fills is None:
+            state.pending_fills = []
+        state.pending_fills.append({
+            "date": state.date,
+            "side": side,
+            "qty": qty,
+            "entry_price": entry_px,
+            "exit_price": exit_px,
+            "entry_order_id": entry_order_id or "",
+            "exit_order_id": (exit_order or {}).get("id", "") if isinstance(exit_order, dict) else "",
+            "entry_is_fill": bool(entry_is_fill),
+            "exit_is_fill": bool(exit_is_fill),
+            "booked_pnl": pnl,
+        })
+
+
+def settle_pending_fills(broker, state: IntradayState) -> IntradayState:
+    """Correct quote-booked P&L from the broker's fills.
+
+    Also refreshes the open position's entry_price from its entry fill, so
+    the target/stop checks and any later exit use what the broker paid.
+    Trades from an earlier day are dropped (the day roll resets P&L).
+    """
+    # Open position: replace a quote entry with the entry fill.
+    if state.side and state.entry_order_id:
+        px, fq = _lookup_fill(broker, state.entry_order_id)
+        if px and abs(px - state.entry_price) > 1e-9:
+            log(f"  entry fill {px:.4f} replaces quote entry {state.entry_price:.4f}")
+            state.entry_price = px
+        if px:
+            state.entry_order_id = ""  # settled
+
+    pending = state.pending_fills or []
+    keep = []
+    for tr in pending:
+        if tr.get("date") != state.date:
+            continue
+        entry_px = float(tr["entry_price"])
+        exit_px = float(tr["exit_price"])
+        qty = float(tr["qty"])
+        if not tr.get("entry_is_fill"):
+            px, _ = _lookup_fill(broker, tr.get("entry_order_id", ""))
+            if px:
+                entry_px = px
+                tr["entry_is_fill"] = True
+        if not tr.get("exit_is_fill"):
+            px, fq = _lookup_fill(broker, tr.get("exit_order_id", ""))
+            if px:
+                exit_px = px
+                tr["exit_is_fill"] = True
+                if fq:
+                    qty = fq
+        tr.update(entry_price=entry_px, exit_price=exit_px, qty=qty)
+        if tr.get("entry_is_fill") and tr.get("exit_is_fill"):
+            direction = 1 if tr["side"] == "long" else -1
+            true_pnl = (exit_px - entry_px) * qty * direction
+            delta = true_pnl - float(tr["booked_pnl"])
+            state.realized_pnl_today += delta
+            log(f"  fill correction {tr['side']} x {qty:g}: booked {float(tr['booked_pnl']):+.2f} "
+                f"-> fills {true_pnl:+.2f} (today {state.realized_pnl_today:+.2f})")
+        else:
+            keep.append(tr)
+    state.pending_fills = keep
+    return state
+
+
 def run_tick(broker: Broker, strategy: SpyIntradayMeanRev, now: datetime = None) -> None:
     """Single tick: decide whether to enter, exit, or hold.
 
@@ -204,6 +353,14 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev, now: datetime = None)
     today = now.date().isoformat()
 
     state = load_state()
+
+    # Correct any P&L booked from quotes once the broker's fills are known.
+    # Before the day roll, so a late fill still corrects the day it belongs to
+    # in the log; trades from a previous day are dropped by the settle step.
+    try:
+        state = settle_pending_fills(broker, state)
+    except Exception as e:
+        log(f"  WARN: fill settlement failed: {e}")
 
     # Roll state on new day
     if state.date != today:
@@ -295,11 +452,17 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev, now: datetime = None)
         # against the cap. The price is the last 5-min close (a mark, the
         # same basis the regular exits use); the fill is not known yet.
         if state.entry_price > 0 and state.qty:
-            direction = 1 if state.side == "long" else -1
-            eod_pnl = (last_close - state.entry_price) * state.qty * direction
-            state.realized_pnl_today += eod_pnl
-            log(f"  EOD realized P&L {eod_pnl:+.2f} "
-                f"(today {state.realized_pnl_today:+.2f})")
+            filled = _await_fill(broker, order)
+            exit_fill = _order_fill_price(filled)
+            entry_is_fill = not state.entry_order_id
+            entry_px = state.entry_price
+            if state.entry_order_id:
+                px, _ = _lookup_fill(broker, state.entry_order_id)
+                if px:
+                    entry_px, entry_is_fill = px, True
+            _book_trade(state, state.side, _order_fill_qty(filled) or state.qty,
+                        entry_px, exit_fill or last_close, state.entry_order_id,
+                        filled, entry_is_fill, bool(exit_fill), "EOD")
         state.side = None
         state.qty = 0.0
         state.entry_price = 0.0
@@ -356,7 +519,17 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev, now: datetime = None)
                     log(f"  exit FAILED: {order}")
                     save_state(state)
                     return
-                state.realized_pnl_today += pl_pct * state.entry_price * state.qty
+                filled = _await_fill(broker, order)
+                exit_fill = _order_fill_price(filled)
+                entry_is_fill = not state.entry_order_id
+                entry_px = state.entry_price
+                if state.entry_order_id:
+                    px, _ = _lookup_fill(broker, state.entry_order_id)
+                    if px:
+                        entry_px, entry_is_fill = px, True
+                _book_trade(state, state.side, _order_fill_qty(filled) or state.qty,
+                            entry_px, exit_fill or current_price, state.entry_order_id,
+                            filled, entry_is_fill, bool(exit_fill), "exit")
             state.side = None
             state.qty = 0.0
             state.entry_price = 0.0
@@ -444,9 +617,13 @@ def run_tick(broker: Broker, strategy: SpyIntradayMeanRev, now: datetime = None)
             log(f"  entry FAILED: {order}")
             save_state(state)
             return
+        filled = _await_fill(broker, order)
+        entry_fill = _order_fill_price(filled)
         state.side = entry_side
-        state.qty = qty
-        state.entry_price = current_price
+        state.qty = _order_fill_qty(filled) or qty
+        state.entry_price = entry_fill or current_price
+        # Kept until the entry fill is known, so later ticks can replace the quote.
+        state.entry_order_id = "" if entry_fill else order.get("id", "")
         state.entry_time = now.isoformat()
         state.peak_price = current_price
         state.trough_price = current_price

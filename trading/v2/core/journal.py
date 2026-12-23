@@ -221,6 +221,40 @@ class Journal:
             self._save()
         return changed
 
+    @staticmethod
+    def is_short(t: dict) -> bool:
+        """True for a row opened by a sell (short). rsi_stock rows are all buys."""
+        return str(t.get("side") or "buy").lower() in ("sell", "short", "sell_short")
+
+    def apply_exit_fill(self, rows: list, exit_price: float, exit_qty=None,
+                        exit_order_id: str = "") -> None:
+        """Write the broker's exit fill onto CLOSED rows and recompute their P&L.
+
+        P&L uses the row's own entry price (the broker's fill once the entry
+        was synced) and the row's qty, capped by the exit order's filled qty.
+        A short's P&L is (entry - exit) x qty.
+        """
+        for t in rows:
+            qty = float(t.get("qty", 0) or 0)
+            if exit_qty:
+                qty = min(qty, float(exit_qty)) if qty else float(exit_qty)
+            entry = t.get("entry_price")
+            if entry in (None, "", 0):
+                base_qty = float(t.get("qty", 0) or 0)
+                entry = (float(t.get("notional") or 0) / base_qty) if base_qty else 0.0
+            entry = float(entry or 0)
+            direction = -1.0 if self.is_short(t) else 1.0
+            t["exit_price"] = exit_price
+            t["exit_qty"] = qty
+            t["exit_pnl"] = round((exit_price - entry) * qty * direction, 2)
+            if entry:
+                t["exit_pnl_pct"] = round((exit_price / entry - 1) * 100 * direction, 4)
+            t["exit_fill_source"] = "broker"
+            if exit_order_id:
+                t["exit_order_id"] = exit_order_id
+        self._recompute_stats()
+        self._save()
+
     def _recompute_stats(self) -> None:
         closed = [t for t in self.data["trades"] if t.get("status") == "closed"]
         wins = sum(1 for t in closed if (t.get("exit_pnl") or 0) > 0)

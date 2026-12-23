@@ -4,6 +4,7 @@ import importlib
 import inspect
 import os
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -295,6 +296,173 @@ def _sync_entry_fills(journal, broker) -> int:
     return updated
 
 
+# Exit-fill polling. Market exits come back pending_new with
+# filled_avg_price null (MU and ORCL on 2026-12-22), so the submit response
+# alone cannot give the fill. Poll the order briefly; if it still has not
+# filled, the row is journaled at the mark and _sync_exit_fills() replaces
+# it on a later tick.
+EXIT_FILL_POLL_ATTEMPTS = 6
+EXIT_FILL_POLL_DELAY = 0.5
+# How far back _sync_exit_fills looks for closed rows booked at a mark.
+EXIT_SYNC_LOOKBACK_DAYS = 7
+
+
+def _await_fill(broker, result, attempts: int = None, delay: float = None) -> dict:
+    """Return the order once it is filled, or the latest order body seen.
+
+    Never raises: a lookup error just returns what we already have, and the
+    caller falls back to its mark price.
+    """
+    attempts = EXIT_FILL_POLL_ATTEMPTS if attempts is None else attempts
+    delay = EXIT_FILL_POLL_DELAY if delay is None else delay
+    if not isinstance(result, dict) or _filled_price(result):
+        return result
+    order_id = result.get("id")
+    if not order_id or not hasattr(broker, "get_order"):
+        return result
+    latest = result
+    for _ in range(max(attempts, 0)):
+        if delay:
+            time.sleep(delay)
+        try:
+            order = broker.get_order(order_id)
+        except Exception as e:
+            print(f"[trader] WARN: could not poll order {order_id}: {e}")
+            return latest
+        if isinstance(order, dict):
+            latest = order
+            if _filled_price(order):
+                return order
+            if order.get("status") in ("canceled", "expired", "rejected"):
+                return order
+    return latest
+
+
+def _parse_local_ts(value):
+    if not value:
+        return None
+    try:
+        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.astimezone().replace(tzinfo=None)
+    return ts
+
+
+def _find_exit_order_fallback(row, closed_orders, trades):
+    """Find the order that closed a row when no exit_order_id was recorded.
+
+    Older rows (before exit_order_id was written) need this. The exit is the
+    earliest FILLED order on the symbol, on the closing side, submitted after
+    the row opened and no later than a few minutes after the row closed. If a
+    later lot of the same symbol was opened before that order, that later
+    entry bounds the search. If two orders tie, the match is ambiguous and
+    nothing is returned.
+    """
+    from datetime import timedelta
+    opened = _parse_local_ts(row.get("timestamp_open"))
+    closed = _parse_local_ts(row.get("timestamp_close"))
+    if not opened or not closed:
+        return None
+    closing_side = "buy" if Journal.is_short(row) else "sell"
+    deadline = closed + timedelta(minutes=15)
+    for other in trades:
+        if other is row or other.get("symbol") != row.get("symbol"):
+            continue
+        o_open = _parse_local_ts(other.get("timestamp_open"))
+        if o_open and opened < o_open:
+            deadline = min(deadline, o_open)
+    candidates = []
+    for o in closed_orders:
+        if o.get("symbol") != row.get("symbol") or o.get("side") != closing_side:
+            continue
+        if o.get("id") == row.get("order_id") or not _filled_price(o):
+            continue
+        sub = _parse_local_ts(o.get("submitted_at") or o.get("created_at"))
+        if not sub or sub <= opened or sub > deadline:
+            continue
+        candidates.append((sub, o))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0])
+    if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
+        return None
+    return candidates[0][1]
+
+
+def _sync_exit_fills(journal, broker, now=None) -> int:
+    """Backfill the broker's exit fill onto recently CLOSED rows booked at a mark.
+
+    The exit path records the mark price when the exit order has not filled
+    by the time the row is closed (exit_fill_source="mark"). Nothing came
+    back for it afterwards: on 2026-12-22 MU was booked at a $759.05 mark
+    (fill $752.21) and ORCL at $117.85 (fill $117.45). This runs once per
+    tick, looks up each such row's exit order (by exit_order_id, or by
+    matching when the id is missing), and rewrites exit_price, exit_qty and
+    exit_pnl from the fill.
+
+    Only rows closed within EXIT_SYNC_LOOKBACK_DAYS and not already
+    "broker" are touched; older history belongs to
+    scripts/reconcile_journal.py. Idempotent: a synced row is "broker".
+    Returns the number of rows updated.
+    """
+    from datetime import timedelta
+    now = now or datetime.now()
+    cutoff = now - timedelta(days=EXIT_SYNC_LOOKBACK_DAYS)
+    trades = journal.data.get("trades", [])
+    pending = []
+    for t in trades:
+        if t.get("status") != "closed" or t.get("exit_fill_source") == "broker":
+            continue
+        closed = _parse_local_ts(t.get("timestamp_close"))
+        if closed is None or closed < cutoff:
+            continue
+        pending.append(t)
+    if not pending:
+        return 0
+
+    closed_orders = None
+    if any(not t.get("exit_order_id") for t in pending) and hasattr(broker, "get_orders_paged"):
+        try:
+            closed_orders = broker.get_orders_paged(status="closed")
+        except Exception as e:
+            print(f"[trader] WARN: could not list closed orders for exit matching: {e}")
+
+    groups = {}
+    for t in pending:
+        order = None
+        oid = t.get("exit_order_id")
+        if oid:
+            try:
+                order = broker.get_order(oid)
+            except Exception as e:
+                print(f"[trader] WARN: could not read exit order {oid} for {t.get('symbol')}: {e}")
+                continue
+        elif closed_orders is not None:
+            order = _find_exit_order_fallback(t, closed_orders, trades)
+            oid = order.get("id") if order else None
+        if not isinstance(order, dict) or not oid:
+            continue
+        if order.get("symbol", t.get("symbol")) != t.get("symbol"):
+            continue
+        price = _filled_price(order)
+        if not price:
+            continue  # not filled yet, or never filled; try again next tick
+        groups.setdefault(oid, {"price": price, "qty": _filled_qty(order), "rows": []})["rows"].append(t)
+
+    updated = 0
+    for oid, g in groups.items():
+        before = [(r.get("symbol"), r.get("exit_price"), r.get("exit_pnl")) for r in g["rows"]]
+        journal.apply_exit_fill(g["rows"], g["price"], g["qty"], oid)
+        for r, (sym, old_px, old_pnl) in zip(g["rows"], before):
+            updated += 1
+            print(f"[trader] journal: {sym} exit fill {g['price']:.4f} "
+                  f"(was {float(old_px or 0):.4f}); pnl {float(old_pnl or 0):+,.2f} -> "
+                  f"{float(r.get('exit_pnl') or 0):+,.2f}")
+    return updated
+
+
 def main():
     config_path = Path(__file__).parent / "config.yaml"
     config = yaml.safe_load(config_path.read_text())
@@ -319,6 +487,8 @@ def main():
     # Replace proposal prices with the broker's fills on open rows before
     # anything below reads the journal.
     _sync_entry_fills(journal, broker)
+    # Replace mark prices with the broker's exit fills on recently closed rows.
+    _sync_exit_fills(journal, broker)
 
     # Restore strategy tags for positions carried over from previous runs.
     # The trader runs as a fresh process every 30 min via cron, so without this
@@ -404,15 +574,20 @@ def main():
                 # fill was $737.46, and the row never reconciled.
                 exit_price = pos.market_value / abs(pos.qty) if pos.qty else 0.0
                 fill_source = "mark"
-                fill_price = _filled_price(result)
-                filled_qty = _filled_qty(result)
+                # The submit response is usually pending_new; poll briefly for
+                # the fill before falling back to the mark (the next ticks'
+                # _sync_exit_fills picks up anything still unfilled).
+                fill_order = _await_fill(broker, result)
+                fill_price = _filled_price(fill_order)
+                filled_qty = _filled_qty(fill_order)
                 if fill_price:
                     exit_price = fill_price
                     fill_source = "broker"
                 qty_closed = abs(pos.qty)
                 if filled_qty and filled_qty < qty_closed:
                     qty_closed = filled_qty
-                pnl = (exit_price - pos.avg_entry_price) * qty_closed
+                direction = -1.0 if pos.qty < 0 else 1.0
+                pnl = (exit_price - pos.avg_entry_price) * qty_closed * direction
                 # Record WHICH exit fired (stop_loss, take_profit,
                 # trailing_stop, ...) instead of a generic "EXIT", so exit
                 # behaviour can be analysed from the journal.
