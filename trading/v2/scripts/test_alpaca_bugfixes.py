@@ -752,6 +752,22 @@ old_state = IntradayState.from_dict({"date": TODAY, "side": None, "realized_pnl_
 check("a state file written before the fix still loads",
       old_state.entry_order_id == "" and old_state.pending_fills is None)
 
+# Regression: _await_fill with nonzero delay must call time.sleep, not datetime.time.sleep.
+class _DelayedFillBroker:
+    def __init__(self):
+        self.polls = 0
+    def get_order(self, oid):
+        self.polls += 1
+        if self.polls >= 2:
+            return {"id": oid, "status": "filled", "filled_avg_price": "731.26", "filled_qty": "1.64"}
+        return {"id": oid, "status": "pending_new", "filled_avg_price": None, "filled_qty": "0"}
+
+_dfb = _DelayedFillBroker()
+_polled = runner._await_fill(_dfb, {"id": "ord-sleep", "status": "pending_new", "filled_avg_price": None}, attempts=3, delay=0.001)
+check("_await_fill sleeps cleanly with nonzero delay (no datetime.time shadowing)",
+      _polled.get("filled_avg_price") == "731.26" and _dfb.polls == 2,
+      f"polled={_polled} polls={_dfb.polls}")
+
 print()
 if failures:
     print(f"FAILED ({len(failures)}): " + ", ".join(failures))
