@@ -51,6 +51,57 @@ CRASH_PATTERNS = [
 ]
 
 
+# How many trailing log lines the watchdog inspects.
+TAIL_LINES = 100
+
+# First line every trader invocation prints once startup is past the broker
+# sync. Verified against trader.py: main() calls registry.sync_from_broker()
+# before anything is printed, and `[trader] universe: N symbols ...` is the
+# first unconditional print (an optional "restored strategy tags" line can
+# precede it only when positions were restored). Because cron appends both
+# stdout and stderr (`>> /tmp/v2_trader.log 2>&1`) and Python flushes stdout
+# before the traceback is written (checked experimentally), a crash inside
+# sync_from_broker() or on import lands AFTER the previous run's output and
+# BEFORE the next run's `universe:` line. So the segment from the last
+# `universe:` line to the end of the log is exactly the latest run, plus any
+# startup crash of a run that died before printing its own `universe:` line.
+RUN_START_MARKER = "[trader] universe:"
+
+
+def _latest_run_lines(lines: list) -> list:
+    """Return the lines of the most recent trader run within the tail.
+
+    `lines` is the tail of the trader log (last TAIL_LINES lines). The
+    latest run starts at the last RUN_START_MARKER line. If the tail has no
+    run-start marker (e.g. the log is short, or a run printed more than
+    TAIL_LINES lines), fall back to the whole tail so a crash is not missed.
+    """
+    start = None
+    for i, line in enumerate(lines):
+        if RUN_START_MARKER in line:
+            start = i
+    if start is None:
+        return list(lines)
+    return list(lines[start:])
+
+
+def _detect_crashes(lines: list) -> tuple:
+    r"""Find crash signatures in the most recent trader run.
+
+    Returns (matched_patterns, crash_count). crash_count is the number of
+    regex matches across CRASH_PATTERNS, so it is >= 1 whenever
+    matched_patterns is non-empty. (The old code counted with
+    str.count(pattern_source), which never matched escaped regex text such
+    as ``Traceback \(most recent call last\):`` and reported 0.)
+    Crashes from earlier runs that a later run followed are ignored, so a
+    transient error does not keep alerting after the trader recovers.
+    """
+    text = "".join(_latest_run_lines(lines))
+    matched = [p.pattern for p in CRASH_PATTERNS if p.search(text)]
+    count = sum(len(p.findall(text)) for p in CRASH_PATTERNS)
+    return matched, count
+
+
 def _heartbeat(status: str, detail: str, now: datetime) -> None:
     """One timestamped line per run on stdout (cron appends it to
     /tmp/v2_watchdog.log).
@@ -95,14 +146,10 @@ def main():
     if LOG.exists():
         try:
             with LOG.open() as f:
-                # Check the last 100 lines for crash signatures
-                recent_lines = f.readlines()[-100:]
-            recent_text = "".join(recent_lines)
-            crashes = [p.pattern for p in CRASH_PATTERNS if p.search(recent_text)]
+                # Check the last 100 lines, scoped to the most recent run
+                recent_lines = f.readlines()[-TAIL_LINES:]
+            crashes, crash_count = _detect_crashes(recent_lines)
             if crashes:
-                # Count how many distinct crash events
-                crash_count = sum(recent_text.count(p) for p in
-                                 [r.pattern for r in CRASH_PATTERNS])
                 last_modified = datetime.fromtimestamp(LOG.stat().st_mtime, tz=CENTRAL)
                 age_min = (now - last_modified).total_seconds() / 60
                 _write_alert(
